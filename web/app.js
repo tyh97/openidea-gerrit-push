@@ -304,14 +304,6 @@
         )
       );
     }
-    if (commitMode && commits.length) {
-      el.commitsNotice.appendChild(
-        noticeNode(
-          "info",
-          "以下 " + commits.length + " 个已有提交尚未推送，会与本次提交的新提交一起推送到 Gerrit。"
-        )
-      );
-    }
     if (!sel.baseFound && commits.length) {
       el.commitsNotice.appendChild(
         noticeNode(
@@ -323,14 +315,9 @@
     if (sel.branch === "HEAD") {
       el.commitsNotice.appendChild(noticeNode("warn", "当前处于分离头指针（detached HEAD）状态，将按所选提交的 SHA 推送。"));
     }
-    if (sel.dirtyFiles > 0) {
+    if (sel.dirtyFiles > 0 && !commitMode) {
       el.commitsNotice.appendChild(
-        noticeNode(
-          commitMode ? "info" : "warn",
-          commitMode
-            ? "本次只提交「待提交的改动」中列出的文件 / 代码块；其余未勾选的改动不会被提交或推送。"
-            : "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。"
-        )
+        noticeNode("warn", "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。")
       );
     }
 
