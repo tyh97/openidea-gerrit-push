@@ -1,0 +1,821 @@
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  const el = {
+    repoPath: $("repoPath"),
+    btnRefresh: $("btnRefresh"),
+    loading: $("loading"),
+    fatal: $("fatal"),
+    fatalText: $("fatalText"),
+    btnFatalRetry: $("btnFatalRetry"),
+    main: $("main"),
+    formView: $("formView"),
+    resultView: $("resultView"),
+    repoSelect: $("repoSelect"),
+    repoSingle: $("repoSingle"),
+    remoteSelect: $("remoteSelect"),
+    targetInput: $("targetInput"),
+    targetList: $("targetList"),
+    refPreview: $("refPreview"),
+    refError: $("refError"),
+    btnCopyRef: $("btnCopyRef"),
+    commitSummary: $("commitSummary"),
+    commitsNotice: $("commitsNotice"),
+    commitList: $("commitList"),
+    reviewers: $("reviewers"),
+    cc: $("cc"),
+    topic: $("topic"),
+    hashtags: $("hashtags"),
+    wip: $("wip"),
+    reviewerChips: $("reviewerChips"),
+    ccChips: $("ccChips"),
+    commandPreview: $("commandPreview"),
+    btnCopyCmd: $("btnCopyCmd"),
+    statusText: $("statusText"),
+    btnClose: $("btnClose"),
+    btnPush: $("btnPush"),
+    btnBack: $("btnBack"),
+    resultIcon: $("resultIcon"),
+    resultTitle: $("resultTitle"),
+    resultSubtitle: $("resultSubtitle"),
+    resultCommand: $("resultCommand"),
+    resultLinksBlock: $("resultLinksBlock"),
+    resultLinks: $("resultLinks"),
+    resultOutput: $("resultOutput"),
+    btnCopyResultCmd: $("btnCopyResultCmd"),
+    btnCopyOutput: $("btnCopyOutput"),
+    toast: $("toast"),
+    branchPill: $("branchPill"),
+  };
+
+  const s = {
+    sel: null,
+    tip: "",
+    allowMissing: false,
+    preview: { destination: "", command: "", error: "" },
+    previewPending: false,
+    previewId: 0,
+    refreshSeq: 0,
+    lastStateId: 0,
+    pushing: false,
+    pushId: 0,
+    result: null,
+    loading: true,
+    fatal: null,
+  };
+
+  let previewTimer = 0;
+  let toastTimer = 0;
+
+  // ---------------------------------------------------------------- helpers
+
+  function send(obj) {
+    try {
+      if (window.openidea && typeof window.openidea.postMessage === "function") {
+        window.openidea.postMessage(JSON.stringify(obj));
+      }
+    } catch (err) {
+      // The frame may be detached while the dialog closes.
+    }
+  }
+
+  function setText(node, text) {
+    if (node) node.textContent = text == null ? "" : String(text);
+  }
+
+  function show(node, visible) {
+    if (node) node.classList.toggle("hidden", !visible);
+  }
+
+  function shortHash(hash) {
+    return hash ? String(hash).slice(0, 7) : "";
+  }
+
+  function parseTokens(input) {
+    return String(input || "")
+      .split(/[,;\uFF0C\uFF1B\s]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+  }
+
+  function formatDate(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    const pad = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  function formatDuration(ms) {
+    if (typeof ms !== "number" || ms < 0) return "";
+    if (ms < 1000) return ms + " ms";
+    return (ms / 1000).toFixed(1) + " s";
+  }
+
+  function normalizeTargetLabel(raw) {
+    let t = String(raw || "").trim();
+    if (t.indexOf("refs/for/") === 0) t = t.slice("refs/for/".length);
+    else if (t.indexOf("refs/heads/") === 0) t = t.slice("refs/heads/".length);
+    return t.replace(/^\/+|\/+$/g, "");
+  }
+
+  function applyTheme(theme) {
+    if (!theme) return;
+    const root = document.documentElement;
+    if (typeof theme.dark === "boolean") root.dataset.theme = theme.dark ? "dark" : "light";
+    const vars = theme.vars || {};
+    for (const key of Object.keys(vars)) {
+      try { root.style.setProperty(key, vars[key]); } catch (err) {}
+    }
+  }
+
+  try {
+    if (window.openidea && window.openidea.theme) applyTheme(window.openidea.theme);
+    if (window.openidea && typeof window.openidea.onThemeChange === "function") {
+      window.openidea.onThemeChange(applyTheme);
+    }
+  } catch (err) {}
+
+  function setStatus(text, kind) {
+    el.statusText.textContent = text || "";
+    el.statusText.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function toast(message) {
+    el.toast.textContent = message;
+    el.toast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.toast.classList.remove("show"), 1700);
+  }
+
+  async function copyText(text) {
+    const value = text == null ? "" : String(text);
+    if (!value || value === "—") {
+      toast("没有可复制的内容");
+      return;
+    }
+    let ok = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(value);
+        ok = true;
+      }
+    } catch (err) {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.className = "copy-helper";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch (err) {
+        ok = false;
+      }
+    }
+    toast(ok ? "已复制到剪贴板" : "复制失败，请手动选择文本复制");
+  }
+
+  // ---------------------------------------------------------------- rendering
+
+  function renderChips() {
+    fillChips(el.reviewerChips, parseTokens(el.reviewers.value), "r");
+    fillChips(el.ccChips, parseTokens(el.cc.value), "cc");
+  }
+
+  function fillChips(container, tokens, kind) {
+    container.innerHTML = "";
+    const seen = Object.create(null);
+    for (const token of tokens) {
+      const key = token.toLowerCase();
+      if (seen[key]) continue;
+      seen[key] = true;
+      const chip = document.createElement("span");
+      chip.className = "chip " + kind;
+      chip.textContent = token;
+      chip.title = token;
+      container.appendChild(chip);
+    }
+    show(container, container.children.length > 0);
+  }
+
+  function includedIndex() {
+    const commits = (s.sel && s.sel.commits) || [];
+    return commits.findIndex((c) => c.hash === s.tip);
+  }
+
+  function includedCommits() {
+    const commits = (s.sel && s.sel.commits) || [];
+    const idx = includedIndex();
+    if (idx < 0) return [];
+    return commits.slice(idx);
+  }
+
+  function noticeNode(kind, text) {
+    const node = document.createElement("div");
+    node.className = "notice " + kind;
+    const icon = document.createElement("span");
+    icon.className = "notice-icon";
+    icon.textContent = kind === "info" ? "i" : "!";
+    const body = document.createElement("span");
+    body.textContent = text;
+    node.appendChild(icon);
+    node.appendChild(body);
+    return node;
+  }
+
+  function renderCommits() {
+    const sel = s.sel || {};
+    const commits = sel.commits || [];
+    el.commitList.innerHTML = "";
+    el.commitsNotice.innerHTML = "";
+
+    if (!commits.length) {
+      el.commitsNotice.appendChild(
+        noticeNode(
+          "info",
+          "没有待推送的提交：当前分支相对于 " + (sel.remote || "origin") + "/" + (sel.target || "master") + " 没有领先提交。"
+        )
+      );
+    }
+    if (!sel.baseFound && commits.length) {
+      el.commitsNotice.appendChild(
+        noticeNode(
+          "warn",
+          "没有找到远端跟踪分支 " + sel.remote + "/" + sel.target + "，无法准确计算领先提交；下面列出当前分支最近 " + commits.length + " 个提交，请确认目标分支。"
+        )
+      );
+    }
+    if (sel.branch === "HEAD") {
+      el.commitsNotice.appendChild(noticeNode("warn", "当前处于分离头指针（detached HEAD）状态，将按所选提交的 SHA 推送。"));
+    }
+    if (sel.dirtyFiles > 0) {
+      el.commitsNotice.appendChild(
+        noticeNode("warn", "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。")
+      );
+    }
+
+    const idx = includedIndex();
+    const included = includedCommits();
+    const missing = included.filter((c) => !c.hasChangeId);
+
+    if (missing.length) {
+      const box = document.createElement("div");
+      box.className = "notice warn";
+      const icon = document.createElement("span");
+      icon.className = "notice-icon";
+      icon.textContent = "!";
+      const body = document.createElement("div");
+      body.className = "notice-body";
+      const title = document.createElement("div");
+      title.className = "notice-title";
+      title.textContent = missing.length + " 个将推送的提交缺少 Change-Id，Gerrit 通常会拒绝推送。";
+      body.appendChild(title);
+      if (sel.hookHint) {
+        const sub = document.createElement("div");
+        sub.className = "notice-sub";
+        sub.textContent = "安装 commit-msg 钩子（在仓库根目录执行）：";
+        body.appendChild(sub);
+        const code = document.createElement("code");
+        code.className = "inline-code";
+        code.textContent = sel.hookHint;
+        body.appendChild(code);
+        const sub2 = document.createElement("div");
+        sub2.className = "notice-sub";
+        sub2.textContent = "安装后执行 git commit --amend --no-edit，为已有提交补齐 Change-Id。";
+        body.appendChild(sub2);
+      }
+      const ack = document.createElement("label");
+      ack.className = "ack";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = s.allowMissing;
+      cb.addEventListener("change", () => {
+        s.allowMissing = cb.checked;
+        updatePushEnabled();
+      });
+      const ackText = document.createElement("span");
+      ackText.textContent = "我已了解风险，仍然推送缺少 Change-Id 的提交";
+      ack.appendChild(cb);
+      ack.appendChild(ackText);
+      body.appendChild(ack);
+      box.appendChild(icon);
+      box.appendChild(body);
+      el.commitsNotice.appendChild(box);
+    }
+
+    if (commits.length) {
+      let summary = "将推送 " + included.length + " / " + commits.length + " 个提交";
+      if (missing.length) summary += " · " + missing.length + " 个缺少 Change-Id";
+      setText(el.commitSummary, summary);
+    } else {
+      setText(el.commitSummary, "");
+    }
+
+    commits.forEach((commit, i) => {
+      const row = document.createElement("label");
+      const isIncluded = idx >= 0 && i >= idx;
+      row.className = "commit " + (isIncluded ? "included" : "excluded");
+      row.title = commit.hash;
+
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "push-tip";
+      radio.value = commit.hash;
+      radio.checked = commit.hash === s.tip;
+      radio.addEventListener("change", () => {
+        if (!radio.checked) return;
+        s.tip = commit.hash;
+        s.allowMissing = false;
+        renderCommits();
+        requestPreview();
+        updatePushEnabled();
+      });
+
+      const main = document.createElement("div");
+      main.className = "commit-main";
+      const subject = document.createElement("div");
+      subject.className = "commit-subject";
+      subject.textContent = commit.subject || "(无提交信息)";
+      const meta = document.createElement("div");
+      meta.className = "commit-meta";
+      meta.textContent = shortHash(commit.hash) + " · " + (commit.author || "") + " · " + formatDate(commit.date);
+      meta.title = commit.hash + (commit.email ? " · " + commit.email : "");
+      main.appendChild(subject);
+      main.appendChild(meta);
+
+      const badges = document.createElement("div");
+      badges.className = "commit-badges";
+      if (i === idx) {
+        const tipBadge = document.createElement("span");
+        tipBadge.className = "badge tip";
+        tipBadge.textContent = "推送至此";
+        badges.appendChild(tipBadge);
+      }
+      const cid = document.createElement("span");
+      cid.className = "badge " + (commit.hasChangeId ? "ok" : "missing");
+      cid.textContent = commit.hasChangeId ? "Change-Id ✓" : "缺少 Change-Id";
+      badges.appendChild(cid);
+
+      row.appendChild(radio);
+      row.appendChild(main);
+      row.appendChild(badges);
+      el.commitList.appendChild(row);
+    });
+  }
+
+  function updatePreviewUI() {
+    const p = s.preview;
+    if (p.error) {
+      setText(el.refPreview, "—");
+      el.refError.textContent = p.error;
+      show(el.refError, true);
+    } else if (p.destination) {
+      setText(el.refPreview, p.destination);
+      el.refError.textContent = "";
+      show(el.refError, false);
+    } else {
+      setText(el.refPreview, "—");
+      el.refError.textContent = "";
+      show(el.refError, false);
+    }
+    setText(el.commandPreview, p.command || "—");
+  }
+
+  function collectForm() {
+    return {
+      repo: s.sel && s.sel.repo ? s.sel.repo : "",
+      remote: s.sel ? s.sel.remote : "",
+      target: el.targetInput.value,
+      tip: s.tip || null,
+      reviewers: el.reviewers.value,
+      cc: el.cc.value,
+      topic: el.topic.value,
+      hashtags: el.hashtags.value,
+      wip: el.wip.value,
+    };
+  }
+
+  function updatePushEnabled() {
+    let disabled = false;
+    if (s.pushing) {
+      disabled = true;
+    } else if (!s.sel || s.sel.fatal || s.fatal) {
+      disabled = true;
+    } else if (s.loading) {
+      disabled = true;
+    } else if (!el.targetInput.value.trim()) {
+      disabled = true;
+    } else if (s.previewPending || !s.preview.destination || s.preview.error) {
+      disabled = true;
+    } else {
+      const inc = includedCommits();
+      if (!inc.length) disabled = true;
+      else if (inc.some((c) => !c.hasChangeId) && !s.allowMissing) disabled = true;
+    }
+    el.btnPush.disabled = disabled;
+    el.btnPush.classList.toggle("busy", s.pushing);
+    el.btnPush.textContent = s.pushing ? "推送中…" : "推送到 Gerrit";
+
+    if (s.fatal || !s.sel) return;
+    if (s.pushing) {
+      setStatus("正在推送到 Gerrit，请稍候…", "");
+    } else if (s.loading) {
+      setStatus("正在读取仓库信息…", "");
+    } else if (s.preview.error) {
+      setStatus(s.preview.error, "error");
+    } else if (!el.targetInput.value.trim()) {
+      setStatus("请填写目标分支", "error");
+    } else if (!(s.sel.commits || []).length) {
+      setStatus("没有可推送的提交", "");
+    } else {
+      const inc = includedCommits();
+      const missing = inc.filter((c) => !c.hasChangeId);
+      if (missing.length && !s.allowMissing) {
+        setStatus("请先勾选确认缺少 Change-Id 的提交", "error");
+      } else if (s.previewPending) {
+        setStatus("将推送 " + inc.length + " 个提交到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value), "");
+      } else if (s.preview.destination) {
+        setStatus("将推送 " + inc.length + " 个提交到 " + s.sel.remote + " · " + s.preview.destination, "");
+      } else {
+        setStatus("", "");
+      }
+    }
+  }
+
+  function renderAll() {
+    renderChips();
+    renderCommits();
+    updatePreviewUI();
+    updatePushEnabled();
+  }
+
+  function requestPreview() {
+    if (!s.sel || s.sel.fatal || s.fatal) return;
+    s.previewPending = true;
+    updatePushEnabled();
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(sendPreview, 110);
+  }
+
+  function sendPreview() {
+    if (!s.sel || s.sel.fatal || s.fatal) {
+      s.previewPending = false;
+      return;
+    }
+    const id = ++s.previewId;
+    send({ op: "preview", id: id, form: collectForm() });
+  }
+
+  function onPreview(msg) {
+    if (msg.id !== s.previewId) return;
+    s.previewPending = false;
+    s.preview = {
+      destination: msg.destination || "",
+      command: msg.command || "",
+      error: msg.error || "",
+    };
+    updatePreviewUI();
+    updatePushEnabled();
+  }
+
+  // ---------------------------------------------------------------- state flow
+
+  function showFatal(message, projectRoot) {
+    s.fatal = message || "未知错误";
+    s.loading = false;
+    show(el.loading, false);
+    show(el.main, false);
+    show(el.fatal, true);
+    setText(el.fatalText, message || "未知错误");
+    setText(el.repoPath, projectRoot || "");
+    el.repoPath.title = projectRoot || "";
+    el.btnRefresh.classList.remove("busy");
+    el.btnRefresh.disabled = false;
+    el.btnPush.disabled = true;
+    show(el.btnBack, false);
+    el.btnClose.textContent = "关闭";
+    setStatus("", "");
+  }
+
+  function reload() {
+    s.loading = true;
+    s.fatal = null;
+    s.pushing = false;
+    s.result = null;
+    s.lastStateId = 0;
+    document.body.classList.remove("result-mode");
+    show(el.resultView, false);
+    show(el.formView, true);
+    show(el.loading, true);
+    show(el.fatal, false);
+    show(el.main, false);
+    show(el.btnBack, false);
+    show(el.btnPush, true);
+    el.btnClose.textContent = "取消";
+    el.btnRefresh.disabled = true;
+    el.btnRefresh.classList.add("busy");
+    setStatus("正在读取仓库信息…", "");
+    send({ op: "ready" });
+  }
+
+  function onState(msg) {
+    const st = msg.state || {};
+    if (msg.reason === "refresh" && typeof msg.id === "number") {
+      if (msg.id < s.lastStateId) return;
+      s.lastStateId = msg.id;
+    }
+    s.loading = false;
+    s.sel = st;
+    s.fatal = st.fatal || null;
+    el.btnRefresh.disabled = false;
+    el.btnRefresh.classList.remove("busy");
+
+    if (st.fatal) {
+      showFatal(st.fatal, st.projectRoot);
+      return;
+    }
+
+    if (msg.reason === "init") {
+      document.body.classList.remove("result-mode");
+      show(el.resultView, false);
+      show(el.formView, true);
+      show(el.btnBack, false);
+      show(el.btnPush, true);
+      el.btnClose.textContent = "取消";
+      const form = st.form || {};
+      el.reviewers.value = form.reviewers || "";
+      el.cc.value = form.cc || "";
+      el.topic.value = form.topic || "";
+      el.hashtags.value = form.hashtags || "";
+      el.wip.value = form.wip || "default";
+    }
+
+    const repos = st.repos || [];
+    el.repoSelect.innerHTML = "";
+    for (const repo of repos) {
+      const option = document.createElement("option");
+      option.value = repo;
+      option.textContent = repo;
+      el.repoSelect.appendChild(option);
+    }
+    if (repos.length > 1) {
+      show(el.repoSelect, true);
+      show(el.repoSingle, false);
+      el.repoSelect.value = st.repo;
+    } else {
+      show(el.repoSelect, false);
+      show(el.repoSingle, true);
+      setText(el.repoSingle, st.repo || "");
+    }
+
+    const remotes = st.remotes || [];
+    el.remoteSelect.innerHTML = "";
+    for (const remote of remotes) {
+      const option = document.createElement("option");
+      option.value = remote.name;
+      const url = remote.pushUrl || remote.fetchUrl || "";
+      option.textContent = remote.name + (url ? "  ·  " + url : "");
+      option.title = url;
+      el.remoteSelect.appendChild(option);
+    }
+    el.remoteSelect.value = st.remote || "";
+    el.remoteSelect.disabled = remotes.length <= 1;
+
+    el.targetList.innerHTML = "";
+    for (const branch of st.branches || []) {
+      const option = document.createElement("option");
+      option.value = branch;
+      el.targetList.appendChild(option);
+    }
+    el.targetInput.value = st.target || "";
+
+    setText(el.repoPath, st.repo || st.projectRoot || "");
+    el.repoPath.title = st.projectRoot || "";
+    setText(el.branchPill, st.branch === "HEAD" ? "detached HEAD" : "分支 " + (st.branch || ""));
+
+    const commits = st.commits || [];
+    s.tip = commits.length ? commits[0].hash : "";
+    s.allowMissing = false;
+    s.preview = { destination: "", command: "", error: "" };
+    s.previewPending = true;
+
+    show(el.loading, false);
+    show(el.fatal, false);
+    show(el.main, true);
+
+    renderAll();
+    requestPreview();
+  }
+
+  function refreshState(selection) {
+    if (!s.sel || s.sel.fatal || s.fatal) {
+      reload();
+      return;
+    }
+    if (document.body.classList.contains("result-mode")) {
+      document.body.classList.remove("result-mode");
+      show(el.resultView, false);
+      show(el.formView, true);
+      show(el.btnBack, false);
+      show(el.btnPush, true);
+      el.btnClose.textContent = "取消";
+    }
+    const id = ++s.refreshSeq;
+    s.loading = true;
+    s.previewPending = true;
+    s.preview = { destination: "", command: "", error: "" };
+    el.btnRefresh.disabled = true;
+    el.btnRefresh.classList.add("busy");
+    updatePreviewUI();
+    updatePushEnabled();
+    send({ op: "refresh", id: id, repo: selection.repo, remote: selection.remote, target: selection.target });
+  }
+
+  // ---------------------------------------------------------------- push
+
+  function doPush() {
+    if (s.pushing || !s.sel || el.btnPush.disabled) return;
+    s.pushing = true;
+    s.pushId += 1;
+    updatePushEnabled();
+    send({ op: "push", id: s.pushId, form: collectForm() });
+  }
+
+  function showResult(msg) {
+    s.result = msg;
+    document.body.classList.add("result-mode");
+    show(el.formView, false);
+    show(el.resultView, true);
+    show(el.btnBack, true);
+    show(el.btnPush, false);
+    el.btnClose.textContent = "关闭";
+    el.resultView.classList.toggle("fail", !msg.ok);
+    el.resultIcon.textContent = msg.ok ? "✓" : "✕";
+    el.resultTitle.textContent = msg.ok ? "推送成功" : "推送失败";
+    const duration = formatDuration(msg.durationMs);
+    el.resultSubtitle.textContent = msg.ok
+      ? (msg.summary || "推送完成") + (duration ? " · 用时 " + duration : "")
+      : (msg.error || "推送失败");
+    setText(el.resultCommand, msg.command || "—");
+    el.resultOutput.textContent = msg.output || (msg.ok ? "（git 没有输出）" : "（没有更多输出）");
+    el.resultLinks.innerHTML = "";
+    const links = msg.links || [];
+    show(el.resultLinksBlock, links.length > 0);
+    for (const url of links) {
+      const row = document.createElement("div");
+      row.className = "link-row";
+      const code = document.createElement("code");
+      code.textContent = url;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "link-btn";
+      btn.textContent = "复制";
+      btn.addEventListener("click", () => copyText(url));
+      row.appendChild(code);
+      row.appendChild(btn);
+      el.resultLinks.appendChild(row);
+    }
+    setStatus(msg.ok ? "推送成功" : (msg.error || "推送失败"), msg.ok ? "ok" : "error");
+    el.resultView.scrollTop = 0;
+  }
+
+  function onPushResult(msg) {
+    if (msg.id !== s.pushId) return;
+    s.pushing = false;
+    showResult(msg);
+  }
+
+  function backToForm() {
+    document.body.classList.remove("result-mode");
+    show(el.resultView, false);
+    show(el.formView, true);
+    show(el.btnBack, false);
+    show(el.btnPush, true);
+    el.btnClose.textContent = "取消";
+    requestPreview();
+    updatePushEnabled();
+  }
+
+  function closeDialog() {
+    try {
+      if (window.openidea && window.openidea.dialog && typeof window.openidea.dialog.close === "function") {
+        window.openidea.dialog.close();
+        return;
+      }
+    } catch (err) {}
+    try { window.close(); } catch (err) {}
+  }
+
+  // ---------------------------------------------------------------- events
+
+  el.reviewers.addEventListener("input", () => {
+    renderChips();
+    requestPreview();
+  });
+  el.cc.addEventListener("input", () => {
+    renderChips();
+    requestPreview();
+  });
+  el.topic.addEventListener("input", requestPreview);
+  el.hashtags.addEventListener("input", requestPreview);
+  el.wip.addEventListener("change", requestPreview);
+
+  el.targetInput.addEventListener("input", () => {
+    if (s.sel) s.sel.target = normalizeTargetLabel(el.targetInput.value);
+    requestPreview();
+  });
+  el.targetInput.addEventListener("change", () => {
+    if (!s.sel || s.sel.fatal) return;
+    refreshState({
+      repo: s.sel.repo,
+      remote: s.sel.remote,
+      target: el.targetInput.value.trim(),
+    });
+  });
+
+  el.repoSelect.addEventListener("change", () => {
+    if (!s.sel) return;
+    refreshState({ repo: el.repoSelect.value, remote: "", target: "" });
+  });
+  el.remoteSelect.addEventListener("change", () => {
+    if (!s.sel) return;
+    refreshState({
+      repo: s.sel.repo,
+      remote: el.remoteSelect.value,
+      target: el.targetInput.value.trim(),
+    });
+  });
+
+  el.btnRefresh.addEventListener("click", () => {
+    if (!s.sel || s.sel.fatal || s.fatal) {
+      reload();
+      return;
+    }
+    refreshState({
+      repo: s.sel.repo,
+      remote: s.sel.remote,
+      target: el.targetInput.value.trim(),
+    });
+  });
+  el.btnFatalRetry.addEventListener("click", reload);
+  el.btnPush.addEventListener("click", doPush);
+  el.btnBack.addEventListener("click", backToForm);
+  el.btnClose.addEventListener("click", closeDialog);
+
+  el.btnCopyRef.addEventListener("click", () => copyText(s.preview.destination || el.refPreview.textContent));
+  el.btnCopyCmd.addEventListener("click", () => copyText(s.preview.command || el.commandPreview.textContent));
+  el.btnCopyResultCmd.addEventListener("click", () => copyText(s.result ? s.result.command : el.resultCommand.textContent));
+  el.btnCopyOutput.addEventListener("click", () => copyText(s.result ? s.result.output : el.resultOutput.textContent));
+
+  document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      if (document.body.classList.contains("result-mode")) return;
+      event.preventDefault();
+      doPush();
+    }
+  });
+
+  // ---------------------------------------------------------------- messages
+
+  function onMessage(text) {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch (err) {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    switch (msg.op) {
+      case "state":
+        onState(msg);
+        break;
+      case "preview":
+        onPreview(msg);
+        break;
+      case "push-result":
+        onPushResult(msg);
+        break;
+      case "reload":
+        reload();
+        break;
+      default:
+        break;
+    }
+  }
+
+  try {
+    if (window.openidea && typeof window.openidea.onMessage === "function") {
+      window.openidea.onMessage(onMessage);
+    }
+  } catch (err) {}
+
+  // Start: tell the plugin that the page is ready and ask for repository state.
+  send({ op: "ready" });
+})();

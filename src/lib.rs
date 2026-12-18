@@ -1,0 +1,852 @@
+//! Gerrit Push — an OpenIDEA plugin that pushes commits to Gerrit review
+//! (`refs/for/<branch>%r=…,cc=…,topic=…`) from a dialog similar to IntelliJ's
+//! Gerrit push window.
+
+mod gerrit;
+mod git;
+
+use gerrit::PushForm;
+use git::{CommitInfo, RemoteInfo};
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::{Error, Invocation, Plugin, host, register_plugin};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const VIEW: &str = "push";
+const PREFS_KEY: &str = "prefs";
+
+/// What the plugin remembers between sessions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Prefs {
+    last_repo: String,
+    last_remote: String,
+    reviewers: String,
+    cc: String,
+    topic: String,
+    hashtags: String,
+    wip: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FormDefaults {
+    reviewers: String,
+    cc: String,
+    topic: String,
+    hashtags: String,
+    wip: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct State {
+    fatal: Option<String>,
+    project_root: String,
+    repos: Vec<String>,
+    repo: String,
+    remotes: Vec<RemoteInfo>,
+    remote: String,
+    branch: String,
+    head: String,
+    target: String,
+    branches: Vec<String>,
+    base_found: bool,
+    commits: Vec<CommitInfo>,
+    dirty_files: usize,
+    missing_change_ids: Vec<String>,
+    hook_hint: String,
+    form: FormDefaults,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RefreshReq {
+    id: u64,
+    repo: String,
+    remote: String,
+    target: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PreviewReq {
+    id: u64,
+    form: PushForm,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PushReq {
+    id: u64,
+    form: PushForm,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewResponse {
+    op: &'static str,
+    id: u64,
+    destination: Option<String>,
+    command: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushResult {
+    op: &'static str,
+    id: u64,
+    ok: bool,
+    error: Option<String>,
+    summary: String,
+    output: String,
+    links: Vec<String>,
+    command: String,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    destination: Option<String>,
+    refspec: Option<String>,
+}
+
+#[derive(Default)]
+struct GerritPush {
+    prefs: Option<Prefs>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn normalize_root(path: &str) -> String {
+    path.trim().trim_end_matches(['/', '\\']).replace('\\', "/")
+}
+
+fn root_key(path: &str) -> String {
+    normalize_root(path).to_lowercase()
+}
+
+fn same_root(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && !b.trim().is_empty() && root_key(a) == root_key(b)
+}
+
+fn post(payload: serde_json::Value) {
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let _ = host::post_view_message(VIEW, &text);
+    }
+}
+
+impl GerritPush {
+    fn prefs(&mut self) -> Prefs {
+        if self.prefs.is_none() {
+            let loaded = host::storage::get(PREFS_KEY)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Prefs>(&s).ok())
+                .unwrap_or_default();
+            self.prefs = Some(loaded);
+        }
+        self.prefs.clone().unwrap_or_default()
+    }
+
+    fn save_prefs(&mut self, prefs: Prefs) {
+        if let Ok(json) = serde_json::to_string(&prefs) {
+            let _ = host::storage::set(PREFS_KEY, &json);
+        }
+        self.prefs = Some(prefs);
+    }
+
+    fn save_prefs_from_form(&mut self, form: &PushForm) {
+        let mut prefs = self.prefs();
+        let repo = normalize_root(&form.repo);
+        if !repo.is_empty() {
+            prefs.last_repo = repo.clone();
+        }
+        if !form.remote.trim().is_empty() {
+            prefs.last_remote = form.remote.trim().to_string();
+        }
+        prefs.reviewers = form.reviewers.clone();
+        prefs.cc = form.cc.clone();
+        prefs.topic = form.topic.clone();
+        prefs.hashtags = form.hashtags.clone();
+        prefs.wip = if form.wip.trim().is_empty() { "default".into() } else { form.wip.clone() };
+        self.save_prefs(prefs);
+    }
+
+    fn build_state(
+        &mut self,
+        ctx: &Invocation,
+        prefs: &Prefs,
+        repo_override: &str,
+        remote_override: &str,
+        target_override: &str,
+    ) -> State {
+        let form = FormDefaults {
+            reviewers: prefs.reviewers.clone(),
+            cc: prefs.cc.clone(),
+            topic: prefs.topic.clone(),
+            hashtags: prefs.hashtags.clone(),
+            wip: if prefs.wip.trim().is_empty() { "default".into() } else { prefs.wip.clone() },
+        };
+        let mut state = State { form, ..Default::default() };
+        let Some(project) = ctx.project() else {
+            state.fatal = Some("没有打开的项目，无法读取 Git 仓库。".into());
+            return state;
+        };
+        state.project_root = project.root().unwrap_or_default();
+        state.repos = discover_repos(&project, &state.project_root);
+        if state.repos.is_empty() {
+            state.fatal = Some("未在当前项目中找到 Git 仓库。请确认项目已打开且处于受信任模式。".into());
+            return state;
+        }
+        let repo = if !repo_override.trim().is_empty() && state.repos.iter().any(|r| same_root(r, repo_override)) {
+            normalize_root(repo_override)
+        } else if !prefs.last_repo.is_empty() && state.repos.iter().any(|r| same_root(r, &prefs.last_repo)) {
+            normalize_root(&prefs.last_repo)
+        } else {
+            state.repos[0].clone()
+        };
+        state.repo = repo.clone();
+        match git::remotes(&repo) {
+            Ok(remotes) => state.remotes = remotes,
+            Err(e) => {
+                state.fatal = Some(format!("读取 Git 远端失败：{e}"));
+                return state;
+            }
+        }
+        if state.remotes.is_empty() {
+            state.fatal = Some("该仓库没有配置 Git 远端（remote），无法推送。请先执行 git remote add origin <gerrit-url>。".into());
+            return state;
+        }
+        state.remote = choose_remote(&state.remotes, remote_override, &prefs.last_remote);
+        state.branch = git::current_branch(&repo).unwrap_or_else(|_| "HEAD".into());
+        match git::head_commit(&repo) {
+            Ok(head) => state.head = head,
+            Err(_) => {
+                state.fatal = Some("当前分支还没有任何提交，暂无可推送的内容。".into());
+                return state;
+            }
+        }
+        state.branches = git::branches(&repo, &state.remote);
+        state.target = choose_target(target_override, &state.branch);
+        let base = git::base_commit(&repo, &state.remote, &state.target);
+        state.base_found = base.is_some();
+        let limit = if state.base_found { 100 } else { 30 };
+        state.commits = git::log_commits(&repo, base.as_deref(), limit).unwrap_or_default();
+        state.missing_change_ids =
+            state.commits.iter().filter(|c| !c.has_change_id).map(|c| c.hash.clone()).collect();
+        state.dirty_files = git::changed_files(&repo);
+        let remote_url = state
+            .remotes
+            .iter()
+            .find(|r| r.name == state.remote)
+            .map(|r| if !r.push_url.trim().is_empty() { r.push_url.as_str() } else { r.fetch_url.as_str() })
+            .unwrap_or("");
+        state.hook_hint = hook_hint(remote_url);
+        state
+    }
+
+    fn handle_message(&mut self, text: &str, ctx: &Invocation) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        let op = value.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        match op {
+            "ready" => {
+                let prefs = self.prefs();
+                let _task = host::begin_task("Gerrit Push", false);
+                let state = self.build_state(ctx, &prefs, "", "", "");
+                post(serde_json::json!({ "op": "state", "reason": "init", "state": state }));
+            }
+            "refresh" => {
+                let req: RefreshReq = serde_json::from_value(value).unwrap_or_default();
+                let prefs = self.prefs();
+                let _task = host::begin_task("Gerrit Push", false);
+                let state = self.build_state(ctx, &prefs, &req.repo, &req.remote, &req.target);
+                if state.fatal.is_none() {
+                    let mut prefs = self.prefs();
+                    prefs.last_repo = normalize_root(&state.repo);
+                    prefs.last_remote = state.remote.clone();
+                    self.save_prefs(prefs);
+                }
+                post(serde_json::json!({ "op": "state", "reason": "refresh", "id": req.id, "state": state }));
+            }
+            "preview" => {
+                let req: PreviewReq = serde_json::from_value(value).unwrap_or_default();
+                let resp = preview_response(&req);
+                if let Ok(v) = serde_json::to_value(&resp) {
+                    post(v);
+                }
+            }
+            "push" => {
+                let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                let resp = self.push_response(&req, ctx);
+                if let Ok(v) = serde_json::to_value(&resp) {
+                    post(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_response(&mut self, req: &PushReq, ctx: &Invocation) -> PushResult {
+        let started = now_ms();
+        let form = &req.form;
+        let built = match gerrit::build_ref(form) {
+            Ok(b) => b,
+            Err(e) => return failed_result(req.id, e, String::new(), None, None, started),
+        };
+        let tip = match gerrit::parse_tip(form.tip.as_deref()) {
+            Ok(t) => t,
+            Err(e) => return failed_result(req.id, e, String::new(), None, None, started),
+        };
+        let repo = normalize_root(&form.repo);
+        let remote = form.remote.trim().to_string();
+        if repo.is_empty() {
+            return failed_result(req.id, "请选择仓库".into(), String::new(), None, None, started);
+        }
+        if remote.is_empty() {
+            return failed_result(req.id, "请选择远端".into(), String::new(), None, None, started);
+        }
+        if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
+            return failed_result(req.id, "远端名称无效".into(), String::new(), None, None, started);
+        }
+        let Some(project) = ctx.project() else {
+            return failed_result(req.id, "没有打开的项目".into(), String::new(), None, None, started);
+        };
+        let repos = discover_repos(&project, &project.root().unwrap_or_default());
+        if !repos.iter().any(|r| same_root(r, &repo)) {
+            return failed_result(
+                req.id,
+                "所选仓库不在当前项目中，已拒绝执行。".into(),
+                String::new(),
+                None,
+                None,
+                started,
+            );
+        }
+        let remotes = git::remotes(&repo).unwrap_or_default();
+        if !remotes.iter().any(|r| r.name == remote) {
+            return failed_result(req.id, format!("远端 `{remote}` 不存在"), String::new(), None, None, started);
+        }
+        let source = tip.clone().unwrap_or_else(|| "HEAD".to_string());
+        let spec = gerrit::refspec(&source, &built.destination);
+        let command = gerrit::command_preview(&remote, &source, &built.destination);
+        let destination = Some(built.destination.clone());
+        let task = host::begin_task("Gerrit Push", false);
+        task.report(0, Some(1), Some("正在推送到 Gerrit…"));
+        let outcome = git::push(&repo, &remote, &spec);
+        task.report(1, Some(1), Some("推送完成"));
+        drop(task);
+        self.save_prefs_from_form(form);
+        match outcome {
+            Ok(out) => {
+                let ok = out.status == Some(0);
+                let output = compose_output(&out.stdout, &out.stderr);
+                let links = extract_links(&output);
+                let error = if ok { None } else { Some(friendly_error(&output)) };
+                let summary = if ok {
+                    if links.is_empty() {
+                        "推送完成".to_string()
+                    } else {
+                        format!("推送成功，已创建/更新 {} 个 Change", links.len())
+                    }
+                } else {
+                    error.clone().unwrap_or_else(|| "推送失败".to_string())
+                };
+                PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok,
+                    error,
+                    summary,
+                    output,
+                    links,
+                    command,
+                    exit_code: out.status,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination,
+                    refspec: Some(spec),
+                }
+            }
+            Err(e) => {
+                let message = format!("执行 git push 失败：{e}");
+                failed_result(req.id, message, command, destination, Some(spec), started)
+            }
+        }
+    }
+}
+
+fn failed_result(
+    id: u64,
+    message: String,
+    command: String,
+    destination: Option<String>,
+    refspec: Option<String>,
+    started: u64,
+) -> PushResult {
+    PushResult {
+        op: "push-result",
+        id,
+        ok: false,
+        error: Some(message.clone()),
+        summary: message,
+        output: String::new(),
+        links: Vec::new(),
+        command,
+        exit_code: None,
+        duration_ms: now_ms().saturating_sub(started),
+        destination,
+        refspec,
+    }
+}
+
+fn preview_response(req: &PreviewReq) -> PreviewResponse {
+    let form = &req.form;
+    let fail = |message: String| PreviewResponse {
+        op: "preview",
+        id: req.id,
+        destination: None,
+        command: None,
+        error: Some(message),
+    };
+    let built = match gerrit::build_ref(form) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let tip = match gerrit::parse_tip(form.tip.as_deref()) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    let remote = form.remote.trim();
+    if remote.is_empty() {
+        return fail("请选择远端".into());
+    }
+    if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
+        return fail("远端名称无效".into());
+    }
+    let source = tip.unwrap_or_else(|| "HEAD".into());
+    let command = gerrit::command_preview(remote, &source, &built.destination);
+    PreviewResponse {
+        op: "preview",
+        id: req.id,
+        destination: Some(built.destination),
+        command: Some(command),
+        error: None,
+    }
+}
+
+fn discover_repos(project: &openidea_plugin::Project, project_root: &str) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut add = |path: String| {
+        let path = normalize_root(&path);
+        if path.is_empty() {
+            return;
+        }
+        if !roots.iter().any(|r| same_root(r, &path)) {
+            roots.push(path);
+        }
+    };
+    if let Ok(vcs_roots) = project.vcs_roots() {
+        for root in vcs_roots {
+            add(root);
+        }
+    }
+    if !project_root.trim().is_empty() {
+        if let Some(top) = git::toplevel(project_root) {
+            add(top);
+        }
+    }
+    roots.sort();
+    roots
+}
+
+fn choose_remote(remotes: &[RemoteInfo], override_name: &str, last: &str) -> String {
+    let has = |name: &str| remotes.iter().any(|r| r.name == name);
+    let trimmed = override_name.trim();
+    if !trimmed.is_empty() && has(trimmed) {
+        return trimmed.to_string();
+    }
+    let trimmed = last.trim();
+    if !trimmed.is_empty() && has(trimmed) {
+        return trimmed.to_string();
+    }
+    for name in ["origin", "gerrit"] {
+        if has(name) {
+            return name.to_string();
+        }
+    }
+    remotes.first().map(|r| r.name.clone()).unwrap_or_default()
+}
+
+/// The target branch defaults to the branch the repository is currently on
+/// (so `feature-6.7` pushes to `refs/for/feature-6.7`). A detached HEAD falls
+/// back to `master`; user input always wins.
+fn choose_target(override_target: &str, current_branch: &str) -> String {
+    let typed = override_target.trim();
+    if !typed.is_empty() {
+        return gerrit::normalize_target(typed).unwrap_or_else(|_| typed.to_string());
+    }
+    let branch = current_branch.trim();
+    if !branch.is_empty() && branch != "HEAD" {
+        return gerrit::normalize_target(branch).unwrap_or_else(|_| branch.to_string());
+    }
+    "master".to_string()
+}
+
+/// Suggests how to install the Gerrit `commit-msg` hook that adds Change-Id.
+pub fn hook_hint(url: &str) -> String {
+    let url = url.trim();
+    if url.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = url.strip_prefix("ssh://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, authority),
+        };
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p),
+            _ => (hostport, "29418"),
+        };
+        let destination = match userinfo {
+            Some(u) if !u.is_empty() => format!("{u}@{host}"),
+            _ => host.to_string(),
+        };
+        return format!("scp -p -P {port} {destination}:hooks/commit-msg .git/hooks/");
+    }
+    for (scheme, rest) in [("https", "https://"), ("http", "http://")] {
+        if let Some(after) = url.strip_prefix(rest) {
+            let host = after.split('/').next().unwrap_or(after);
+            return format!("curl -Lo .git/hooks/commit-msg {scheme}://{host}/tools/hooks/commit-msg");
+        }
+    }
+    // scp-like syntax: user@host:path
+    if let Some((left, _path)) = url.split_once(':') {
+        if left.contains('@') && !left.contains('/') {
+            if let Some((user, host)) = left.rsplit_once('@') {
+                return format!("scp -p -P 29418 {user}@{host}:hooks/commit-msg .git/hooks/");
+            }
+        }
+    }
+    String::new()
+}
+
+fn compose_output(stdout: &str, stderr: &str) -> String {
+    let mut out = String::new();
+    let o = stdout.trim();
+    let e = stderr.trim();
+    if !o.is_empty() {
+        out.push_str(o);
+    }
+    if !e.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(e);
+    }
+    const MAX: usize = 20_000;
+    if out.chars().count() > MAX {
+        let mut cut: String = out.chars().take(MAX).collect();
+        cut.push_str("\n…（输出过长，已截断）");
+        return cut;
+    }
+    out
+}
+
+fn extract_links(text: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'' | '.'));
+        if (token.starts_with("https://") || token.starts_with("http://")) && token.len() > 8 {
+            if !links.iter().any(|l| l == token) {
+                links.push(token.to_string());
+            }
+            if links.len() >= 50 {
+                break;
+            }
+        }
+    }
+    links
+}
+
+fn friendly_error(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains("missing change-id") || (lower.contains("change-id") && lower.contains("missing")) {
+        return "提交缺少 Change-Id，Gerrit 拒绝了推送。请安装 commit-msg 钩子后执行 git commit --amend --no-edit 补齐 Change-Id。"
+            .into();
+    }
+    if lower.contains("no new changes") {
+        return "没有产生新的 Change（提交内容与已有 Change 相同）。".into();
+    }
+    if lower.contains("permission denied")
+        || lower.contains("not authorized")
+        || lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+    {
+        return "认证失败或没有推送权限：请检查 Git 凭据、SSH Key 或远端地址。".into();
+    }
+    if lower.contains("is closed") || lower.contains("[change closed]") || lower.contains("change is closed") {
+        return "目标 Change 已关闭，无法更新。".into();
+    }
+    if lower.contains("non-fast-forward") || lower.contains("fetch first") {
+        return "推送被拒绝：远端有更新，请先 pull/rebase 后重试。".into();
+    }
+    if lower.contains("does not appear to be a git repository")
+        || lower.contains("could not read from remote repository")
+    {
+        return "无法访问远端仓库：请检查远端地址、网络与权限。".into();
+    }
+    "推送失败，请查看下方输出。".into()
+}
+
+impl Plugin for GerritPush {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            "open-push" => {
+                if ctx.project().is_none() {
+                    return Err(Error::Failed("请先打开一个项目".into()));
+                }
+                host::reveal_view(VIEW)?;
+                // When the dialog was already open, reveal does nothing; ask it to
+                // reload the repository state so the window reflects the current branch.
+                let _ = host::post_view_message(VIEW, "{\"op\":\"reload\"}");
+                Ok(None)
+            }
+            other => Err(Error::NotFound(format!("unknown command {other}"))),
+        }
+    }
+}
+
+impl Views for GerritPush {
+    fn render(&mut self, view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
+        // The window is a dialog rendered by web/index.html; this is only a fallback.
+        if view == VIEW {
+            Ok(View::message("Gerrit Push 由 web/index.html 渲染"))
+        } else {
+            Err(Error::NotFound(view.into()))
+        }
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != VIEW {
+            return Ok(());
+        }
+        if let ViewEvent::Message(text) = event {
+            self.handle_message(&text, ctx);
+        }
+        Ok(())
+    }
+}
+
+register_plugin!(GerritPush, views);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_change_links_from_push_output() {
+        let text = "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\nremote:   https://gerrit.example.com/c/team/proj/+/12346 (fix)\n";
+        assert_eq!(
+            extract_links(text),
+            vec![
+                "https://gerrit.example.com/c/team/proj/+/12345".to_string(),
+                "https://gerrit.example.com/c/team/proj/+/12346".to_string()
+            ]
+        );
+        assert!(extract_links("To ssh://host/repo\n * [new branch] HEAD -> refs/for/master").is_empty());
+    }
+
+    #[test]
+    fn friendly_errors_cover_common_gerrit_rejections() {
+        assert!(friendly_error("! [remote rejected] HEAD -> refs/for/master (missing Change-Id in message footer)").contains("Change-Id"));
+        assert!(friendly_error("! [remote rejected] (no new changes)").contains("没有产生新的 Change"));
+        assert!(friendly_error("fatal: Authentication failed for 'https://host/'").contains("认证"));
+        assert!(friendly_error("something odd").contains("推送失败"));
+    }
+
+    #[test]
+    fn hook_hints_follow_the_remote_url() {
+        assert_eq!(
+            hook_hint("ssh://user@gerrit.example.com:29418/team/proj.git"),
+            "scp -p -P 29418 user@gerrit.example.com:hooks/commit-msg .git/hooks/"
+        );
+        assert_eq!(
+            hook_hint("https://gerrit.example.com/team/proj"),
+            "curl -Lo .git/hooks/commit-msg https://gerrit.example.com/tools/hooks/commit-msg"
+        );
+        assert_eq!(
+            hook_hint("user@gerrit.example.com:team/proj"),
+            "scp -p -P 29418 user@gerrit.example.com:hooks/commit-msg .git/hooks/"
+        );
+        assert_eq!(hook_hint("/local/path/repo.git"), "");
+    }
+
+    #[test]
+    fn chooses_remote_and_target_defaults() {
+        let remotes = vec![
+            RemoteInfo { name: "upstream".into(), fetch_url: "u".into(), push_url: "u".into() },
+            RemoteInfo { name: "origin".into(), fetch_url: "o".into(), push_url: "o".into() },
+        ];
+        assert_eq!(choose_remote(&remotes, "upstream", "origin"), "upstream");
+        assert_eq!(choose_remote(&remotes, "missing", "origin"), "origin");
+        assert_eq!(choose_remote(&remotes, "", ""), "origin");
+        let only = vec![RemoteInfo { name: "gerrit".into(), fetch_url: "g".into(), push_url: "g".into() }];
+        assert_eq!(choose_remote(&only, "", ""), "gerrit");
+        assert_eq!(choose_target("", "feature-6.7"), "feature-6.7");
+        assert_eq!(choose_target("", "HEAD"), "master");
+        assert_eq!(choose_target("", ""), "master");
+        assert_eq!(choose_target("master", "feature-6.7"), "master");
+        assert_eq!(choose_target("refs/heads/develop", "feature-6.7"), "develop");
+    }
+
+    #[test]
+    fn preview_reports_ref_and_validation_errors() {
+        let form = PushForm {
+            target: "master".into(),
+            remote: "origin".into(),
+            reviewers: "alice@example.com".into(),
+            ..Default::default()
+        };
+        let ok = preview_response(&PreviewReq { id: 7, form: form.clone() });
+        assert!(ok.error.is_none());
+        assert_eq!(ok.destination.as_deref(), Some("refs/for/master%r=alice@example.com"));
+        assert_eq!(
+            ok.command.as_deref(),
+            Some("git push origin HEAD:refs/for/master%r=alice@example.com")
+        );
+        let bad = preview_response(&PreviewReq {
+            id: 8,
+            form: PushForm { reviewers: "bad!token".into(), ..form },
+        });
+        assert!(bad.error.is_some());
+        assert!(bad.destination.is_none());
+    }
+
+    #[test]
+    fn output_is_combined_and_truncated() {
+        assert_eq!(compose_output("out\n", "err\n"), "out\nerr");
+        let long = "x".repeat(20_100);
+        let combined = compose_output(&long, "");
+        assert!(combined.ends_with("（输出过长，已截断）"));
+        assert!(combined.chars().count() < 20_100);
+    }
+
+    #[test]
+    fn push_flow_runs_git_and_saves_prefs() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(
+                    0,
+                    "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n",
+                    "",
+                )
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains(" push ") {
+                out(
+                    0,
+                    "",
+                    "To ssh://u@gerrit.example.com:29418/team/proj.git\n * [new branch] HEAD -> refs/for/master\nremote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\n",
+                )
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+
+        let mut plugin = GerritPush::default();
+        let form = PushForm {
+            repo: "/work/proj".into(),
+            remote: "origin".into(),
+            target: "master".into(),
+            reviewers: "alice@example.com".into(),
+            ..Default::default()
+        };
+        let result = plugin.push_response(&PushReq { id: 9, form: form.clone() }, &host.invocation());
+        assert!(result.ok, "{}", result.summary);
+        assert_eq!(result.links, vec!["https://gerrit.example.com/c/team/proj/+/12345".to_string()]);
+        assert!(result.command.contains("HEAD:refs/for/master%r=alice@example.com"));
+
+        let runs = host.process_runs();
+        let push = runs.iter().find(|run| run.args.iter().any(|a| a == "push")).expect("git push ran");
+        assert_eq!(push.args.first().map(String::as_str), Some("-C"));
+        assert_eq!(push.args.get(1).map(String::as_str), Some("/work/proj"));
+        assert!(push.args.iter().any(|a| a == "HEAD:refs/for/master%r=alice@example.com"));
+
+        let stored = host.storage();
+        let saved = stored.get("prefs").expect("prefs saved");
+        assert!(saved.contains("alice@example.com"));
+        assert!(saved.contains("/work/proj"));
+
+        // A repository outside the project is refused before running git.
+        let outside = PushForm { repo: "/elsewhere/other".into(), ..form };
+        let refused = plugin.push_response(&PushReq { id: 10, form: outside }, &host.invocation());
+        assert!(!refused.ok);
+        assert!(refused.error.unwrap_or_default().contains("不在当前项目中"));
+    }
+
+    #[test]
+    fn default_target_is_the_current_branch() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("remote -v") {
+                out(
+                    0,
+                    "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n",
+                    "",
+                )
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "feature-6.7\n", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(0, "0123456789abcdef0123456789abcdef01234567\n", "")
+            } else if joined.contains("for-each-ref") {
+                out(0, "origin/feature-6.7\norigin/master\n", "")
+            } else if joined.contains("rev-parse --verify --quiet refs/remotes/origin/feature-6.7") {
+                out(0, "1111111111111111111111111111111111111111\n", "")
+            } else if joined.contains(" log ") {
+                out(0, "", "")
+            } else if joined.contains("status --porcelain") {
+                out(0, "", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_none(), "{:?}", state.fatal);
+        assert_eq!(state.branch, "feature-6.7");
+        assert_eq!(state.target, "feature-6.7");
+        assert!(state.base_found);
+        assert!(state.branches.contains(&"feature-6.7".to_string()));
+        let runs = host.process_runs();
+        assert!(runs.iter().any(|run| {
+            run.args.iter().any(|a| a == "refs/remotes/origin/feature-6.7^{commit}")
+        }));
+        assert!(!runs.iter().any(|run| {
+            run.args.iter().any(|a| a == "refs/remotes/origin/master^{commit}")
+        }));
+    }
+}

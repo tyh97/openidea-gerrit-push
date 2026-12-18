@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gerrit Push</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="4" y="4" width="56" height="56" rx="14" fill="#2f6fed"/>
+        <path d="M32 47V21" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+        <path d="M20 32l12-12 12 12" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="32" cy="49" r="3.6" fill="#fff"/>
+      </svg>
+      <div class="brand-text">
+        <div class="title">Gerrit Push</div>
+        <div class="subtitle" id="repoPath" title="">正在读取…</div>
+      </div>
+    </div>
+    <button class="icon-btn" id="btnRefresh" type="button" title="重新读取分支与提交">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>刷新</span>
+    </button>
+  </header>
+
+  <div id="loading" class="center-panel">
+    <div class="spinner"></div>
+    <p>正在读取仓库信息…</p>
+  </div>
+
+  <div id="fatal" class="center-panel hidden">
+    <div class="fatal-mark">!</div>
+    <h2>无法打开推送窗口</h2>
+    <p id="fatalText" class="fatal-text"></p>
+    <p class="hint">请确认项目根目录（或其子目录）是 Git 仓库、项目已信任，并在 设置 › 插件 中允许 Gerrit Push 的 process:git 权限。</p>
+    <button type="button" id="btnFatalRetry" class="btn">重试</button>
+  </div>
+
+  <main id="main" class="hidden">
+    <div class="content" id="formView">
+      <div class="col-left">
+        <section class="card">
+          <div class="card-head">
+            <h3>推送目标</h3>
+            <span class="branch-pill" id="branchPill"></span>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">仓库</span>
+              <select id="repoSelect"></select>
+              <span id="repoSingle" class="static-value"></span>
+            </label>
+            <label class="field">
+              <span class="field-label">远端</span>
+              <select id="remoteSelect"></select>
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">目标分支 <span class="sub">推送到 <code>refs/for/&lt;目标分支&gt;</code></span></span>
+            <input id="targetInput" list="targetList" type="text" placeholder="默认当前分支" spellcheck="false" autocomplete="off" autofocus>
+            <datalist id="targetList"></datalist>
+          </label>
+          <div class="ref-preview">
+            <div class="ref-head">
+              <span class="field-label">推送引用</span>
+              <button type="button" class="link-btn" id="btnCopyRef">复制</button>
+            </div>
+            <code id="refPreview" class="ref-code">—</code>
+            <div id="refError" class="inline-error hidden"></div>
+          </div>
+        </section>
+
+        <section class="card grow">
+          <div class="card-head">
+            <h3>提交</h3>
+            <span class="counter" id="commitSummary"></span>
+          </div>
+          <div id="commitsNotice"></div>
+          <div id="commitList" class="commit-list"></div>
+        </section>
+      </div>
+
+      <div class="col-right">
+        <section class="card">
+          <div class="card-head"><h3>评审设置</h3></div>
+          <label class="field">
+            <span class="field-label">审核人 <span class="sub">reviewers · <code>r=</code></span></span>
+            <textarea id="reviewers" rows="2" placeholder="alice@example.com, bob" spellcheck="false"></textarea>
+            <div class="chips" id="reviewerChips"></div>
+          </label>
+          <label class="field">
+            <span class="field-label">抄送人 <span class="sub">CC · <code>cc=</code></span></span>
+            <textarea id="cc" rows="2" placeholder="carol@example.com" spellcheck="false"></textarea>
+            <div class="chips" id="ccChips"></div>
+          </label>
+          <label class="field">
+            <span class="field-label">Topic <span class="sub">可选</span></span>
+            <input id="topic" type="text" placeholder="例如 driver/i42" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field-label">Hashtags <span class="sub">可选，逗号分隔</span></span>
+            <input id="hashtags" type="text" placeholder="例如 stable-fix" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field-label">推送状态</span>
+            <select id="wip">
+              <option value="default">不指定（沿用默认）</option>
+              <option value="wip">WIP（%wip，草稿）</option>
+              <option value="ready">Ready（%ready，就绪）</option>
+            </select>
+          </label>
+          <div class="hint small">审核人/抄送人可用逗号、分号或空格分隔；支持邮箱或 Gerrit 用户名。填写内容会记住，下次打开自动带出。</div>
+        </section>
+        <section class="card">
+          <div class="card-head">
+            <h3>命令预览</h3>
+            <button type="button" class="link-btn" id="btnCopyCmd">复制</button>
+          </div>
+          <code id="commandPreview" class="command-code">—</code>
+        </section>
+      </div>
+    </div>
+
+    <div id="resultView" class="result hidden">
+      <div class="result-head">
+        <div id="resultIcon" class="result-icon">✓</div>
+        <div>
+          <h2 id="resultTitle"></h2>
+          <p id="resultSubtitle" class="result-sub"></p>
+        </div>
+      </div>
+      <div class="result-block">
+        <div class="result-block-head"><span>推送命令</span><button class="link-btn" id="btnCopyResultCmd" type="button">复制</button></div>
+        <code id="resultCommand" class="command-code"></code>
+      </div>
+      <div class="result-block hidden" id="resultLinksBlock">
+        <div class="result-block-head"><span>Change 链接</span></div>
+        <div id="resultLinks" class="links"></div>
+      </div>
+      <div class="result-block">
+        <div class="result-block-head"><span>Git 输出</span><button class="link-btn" id="btnCopyOutput" type="button">复制输出</button></div>
+        <pre id="resultOutput" class="output"></pre>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-left"><span id="statusText" class="status"></span></div>
+    <div class="footer-right">
+      <button type="button" class="btn hidden" id="btnBack">返回修改</button>
+      <button type="button" class="btn" id="btnClose">取消</button>
+      <button type="button" class="btn primary" id="btnPush" disabled>推送到 Gerrit</button>
+    </div>
+  </footer>
+</div>
+<div id="toast" class="toast" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>
