@@ -10,6 +10,7 @@
 
 ## 功能
 
+- **一步提交并推送（0.2.0）**：在提交工具窗口 / 提交对话框的消息上方工具栏点「提交并推送 Gerrit…」，确认弹窗里的待提交改动与提交信息后，先执行 `git commit`（运行 Git 钩子，Gerrit 的 `commit-msg` 钩子会生成 Change-Id），再推送到 `refs/for/<当前分支>`。支持只勾选部分文件 / 部分代码块与 Amend（含仅改提交信息）。
 - **自动组装 `refs/for/…`**：默认目标分支**跟随当前分支**（当前在 `feature-6.7` 时生成 `refs/for/feature-6.7`，在 `master` 时生成 `refs/for/master`），可手动修改；detached HEAD 时回退到 `master`。自动附带 `%r=…,cc=…,topic=…,hashtag=…,wip|ready` 等 Gerrit push options。
 - **提交列表**：按 `<remote>/<目标分支>..HEAD` 列出待推送提交（最多 100 个）；可按“推送到哪个提交”只推前面一部分（所选提交及其更早提交）。
 - **Change-Id 检查**：逐条标注是否带 `Change-Id` 页脚；缺少时给出 `commit-msg` 钩子安装命令，并要求勾选确认才允许继续推送。
@@ -31,13 +32,33 @@
 `dist/plugin.wasm` 已随仓库构建好，可直接安装：
 
 1. 打开 **Settings › Plugins**。
-2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/dztan.gerrit-push-0.1.1.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
+2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/dztan.gerrit-push-0.2.0.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
 3. 在权限弹窗中允许：`project.read`、`vcs.read`、`process:git`、`storage`，以及可选的 `clipboard`（复制按钮使用）。
 4. 若通过 `openidea-plugin link` 链接开发，则把本文件夹加入 `links.json` 后在 **Settings › Plugins** 中 **Review Permissions…** 允许即可。
 
 ## 使用
 
-打开一个已信任的项目，然后任选一种方式打开窗口：
+打开一个已信任的项目后，有两个命令：
+
+### 一步提交并推送（推荐）
+
+在 **提交工具窗口**（非模态提交界面）或 **提交对话框** 里，消息输入框上方的工具栏会有一个插件图标按钮（悬停提示 **提交并推送 Gerrit…**）——这是 OpenIDEA 官方提供的 `commit.message` 插件菜单入口。它也会出现在 **Tools › 提交并推送 Gerrit…**、Find Action（搜索 `提交并推送 Gerrit`）与快捷键 `Ctrl+Alt+Shift+H`（macOS 为 `Meta+Alt+Shift+H`）。
+
+1. 在提交窗口勾选要提交的文件 / 代码块，写好提交信息（可选 Amend）。
+2. 点消息上方工具栏的插件图标（或 `Ctrl+Alt+Shift+H`），弹出 Gerrit 弹窗：左侧显示待提交文件清单与提交信息，右侧照常填写审核人、抄送人、Topic 等并选择远端 / 目标分支（默认当前分支）。
+3. 点 **提交并推送 Gerrit**（或 `Ctrl+Enter`）：先按提交窗口里的勾选与提交信息执行 `git commit`，成功后立刻把新提交推到 `refs/for/<目标分支>`，结果页显示 Change 链接与 Git 输出。
+
+补充说明：
+
+- 提交由插件调用系统 `git commit` 完成（使用按提交窗口内容构造的临时索引）：支持部分文件勾选、部分代码块（按 `pending_commit` 给出的改动摘要）、新增 / 删除 / 重命名与 Amend；运行 Git 钩子（`pre-commit`、`commit-msg` 等），因此装好 Gerrit `commit-msg` 钩子时 Change-Id 会照常生成。
+- 如果提交成功但推送失败，结果页会明确显示「已提交，推送失败」并保留提交哈希；点 **继续推送** 会切回普通推送窗口，可调整后重试推送，不会重复提交。
+- 一次只能提交并推送一个仓库的改动；提交窗口里跨多个仓库的勾选会提示改用原生提交后再推送。
+- **不经过 IDE 的提交前检查与提交选项**：静态分析 / TODO 检查、插件 `commitChecks`，以及作者 / 日期 / Sign-off / “运行 Git 钩子”开关不会套用；请以 Git 身份配置（`user.name` / `user.email`）和 Git 钩子为准。提交成功后 IDE 提交窗口里的提交信息可能仍需手动清空。
+- 这一步的入口由 OpenIDEA 插件 API 决定：原生「提交并推送…」按钮行与原生对话框**不能**由插件改写或在旁边加按钮，也没有可覆盖原生按钮/动作的 API；`commit.message` 是官方给提交窗口提供的插件入口。
+
+### 推送已有提交
+
+已经完成原生提交、只想推送时，用「推送到 Gerrit…」：
 
 - **分支菜单（推荐）**：点击顶部工具栏的当前分支（如 `master`）打开分支弹窗，点 **推送到 Gerrit…** —— 它和原生的 **更新项目… / 提交… / 推送…** 在同一个菜单里（插件的 `git.branches.popup` 集成）；
 - 菜单 **Tools › 推送到 Gerrit…**；
@@ -104,7 +125,9 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 
 ## 已知限制
 
-- **Change-Id 不会自动生成**：插件只检查并给出 `commit-msg` 钩子安装提示；请先在仓库安装 Gerrit 的 `commit-msg` 钩子，缺少时执行 `git commit --amend --no-edit`。
+- **Change-Id 依赖 `commit-msg` 钩子**：「提交并推送 Gerrit」会用系统 `git commit` 执行仓库钩子，装了 Gerrit 的 `commit-msg` 钩子时自动生成 Change-Id；未安装则不生成，推送会因缺少 Change-Id 被拒绝。「推送到 Gerrit…」只检查并给出钩子安装提示；已有提交可在安装钩子后执行 `git commit --amend --no-edit` 补齐。
+- **一步提交并推送不经过 IDE 的提交流程**：不会运行 IDE 的提交前检查（静态分析 / TODO / 插件 `commitChecks`），也不套用提交选项里的作者 / 日期 / Sign-off / “运行 Git 钩子”开关；提交使用系统 Git 身份（`user.name` / `user.email`），始终运行 Git 钩子。只支持单仓库提交；跨仓库改动请用原生提交后再推送。
+- **无法替换 / 内嵌原生「提交并推送…」**：OpenIDEA 插件 API 没有提交按钮行的贡献点，也不能覆盖原生动作或把 Gerrit 目标塞进原生「提交并推送…」对话框；本插件通过官方 `commit.message` 入口在提交窗口消息上方提供图标按钮，并自带弹窗完成提交 + 推送。
 - **目标分支建议列表来自本地 remote-tracking refs**（如 `refs/remotes/origin/*`）；远端新分支未 `git fetch` 时可直接手动输入分支名。
 - **单次推送约 60 秒上限**：插件在宿主 `task` 内执行 `git push`（宿主对带 task 的调用给 60 秒预算）；特别大的仓库或很慢的网络可能超时。
 - **不提供 Review 功能**：查看 Change、打分、评论等请到 Gerrit 网页；结果页会列出推送输出中的 Change 链接，可复制后打开。
@@ -119,7 +142,8 @@ openidea-gerrit-push/
 ├─ Cargo.toml
 ├─ src/lib.rs                  插件入口、对话框消息协议、状态构建、推送与结果处理
 ├─ src/gerrit.rs               refs/for 组装、参数校验、转义（纯逻辑 + 单测）
-├─ src/git.rs                  git 调用与输出解析（纯逻辑 + 单测）
+├─ src/git.rs                  git 调用、临时索引提交、输出解析（纯逻辑 + 单测）
+├─ scripts/release.ps1         构建 wasm → 打包 .oiplugin → 版本变化时自动 git 提交
 ├─ web/index.html              推送窗口页面
 ├─ web/app.js                  窗口交互（无构建工具、无外部依赖）
 ├─ web/styles.css              跟随 IDE 主题的样式
@@ -134,9 +158,12 @@ openidea-gerrit-push/
 rustup target add wasm32-wasip2
 cd openidea-gerrit-push
 cargo test
-cargo build --release --target wasm32-wasip2
-Copy-Item target/wasm32-wasip2/release/openidea_gerrit_push.wasm dist/plugin.wasm -Force
+# 构建 wasm、复制到 dist/plugin.wasm、打包 dist/dztan.gerrit-push-<version>.oiplugin
+pwsh scripts/release.ps1
 ```
+
+- 本目录是一个独立的 Git 仓库（`git init` 于 `openidea-gerrit-push/`，与上层 `openIdea-plugins` 仓库相互独立）。
+- 更新版本时同步修改 `plugin.toml` 与 `Cargo.toml` 的 `version`（脚本会校验两者一致），再运行 `pwsh scripts/release.ps1`；脚本发现版本相对上一次提交发生变化时，会自动 `git add -A` 并提交为 `release: v<version>`。版本没变时不会自动提交（可用 `-ForceCommit` 强制提交）。
 
 仓库里 vendored 的 SDK 来自 `l0ng-ai/openidea` 标签 `v0.1.60`（`sdk/rust/openidea-plugin` 与 `wit/`），离线即可构建；升级时替换 `vendor/openidea-plugin` 并同步调整 `plugin.toml` 的 `engines.openidea`。
 
@@ -155,6 +182,8 @@ Copy-Item target/wasm32-wasip2/release/openidea_gerrit_push.wasm dist/plugin.was
 | 插件 → 页面 | `preview` | `destination`、`command` 或 `error` |
 | 页面 → 插件 | `push` | 执行 `git push` |
 | 插件 → 页面 | `push-result` | `ok`、`summary`、`error`、`output`、`links`、`exitCode`、`durationMs` 等 |
+| 页面 → 插件 | `commit-push` | 一步提交并推送：按提交窗口 draft 执行 `git commit`，再 `git push` 到 Gerrit（`state.pending` 存在时可用） |
+| 插件 → 页面 | `push-result`（提交模式） | 额外包含 `committed`、`commitHash`；提交成功但推送失败时 `committed: true, ok: false` |
 | 插件 → 页面 | `reload` | 再次执行打开命令且窗口已打开时，通知页面刷新状态 |
 
 ## 故障排查

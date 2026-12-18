@@ -1,9 +1,10 @@
 id = "dztan.gerrit-push"
 name = "Gerrit Push"
-version = "0.1.2"
+version = "0.2.0"
 description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支提交组装成 refs/for/<目标分支>，可填写审核人（r=）、抄送人（cc=）、Topic、Hashtags 与 WIP/Ready 状态，一键推送并查看结果。
 
 【主要功能】
+· 一步提交并推送：在提交工具窗口 / 提交对话框消息上方的工具栏点「提交并推送 Gerrit…」，弹窗确认待提交改动与提交信息后，先执行 git commit（运行 Git 钩子生成 Change-Id），再推送到 refs/for/<当前分支>；支持部分勾选、部分代码块与 Amend
 · 推送目标：选择仓库、远端与目标分支（默认跟随当前分支，如 feature-6.7 → refs/for/feature-6.7），自动附带 %r=…,cc=…,topic=… 等 push options
 · 提交列表：列出相对 <remote>/<目标分支> 领先的提交，可选择推送到哪个提交（包含其之前的提交），并标注是否带 Change-Id
 · 审核与抄送：审核人对应 r=，抄送人对应 cc=，支持逗号/空格分隔多个邮箱或 Gerrit 用户名
@@ -16,7 +17,8 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 """
 authors = ["dztan"]
 license = "MIT"
-change-notes = """0.1.2 — 目标分支默认改为跟随当前分支（当前在 feature-6.7 时自动生成 refs/for/feature-6.7），不再被上次保存的 master 覆盖；detached HEAD 时回退到 master。
+change-notes = """0.2.0 — 一步提交并推送：提交工具窗口 / 提交对话框的消息上方工具栏新增「提交并推送 Gerrit…」按钮（commit.message 菜单入口，显示插件图标，悬停提示命令名）；弹窗显示提交窗口里勾选的改动与提交信息，点击「提交并推送 Gerrit」先按勾选执行 git commit（运行 Git 钩子生成/保留 Change-Id），随后推送到 refs/for/<当前分支>。支持只勾选部分文件 / 部分代码块、Amend（含仅改提交信息）；提交成功但推送失败时会明确提示并可直接继续推送。注意：Git 提交由插件调用 git commit 完成，不经过 IDE 的提交前检查与提交选项（作者/日期/Sign-off/Run Git hooks 开关）。
+0.1.2 — 目标分支默认改为跟随当前分支（当前在 feature-6.7 时自动生成 refs/for/feature-6.7），不再被上次保存的 master 覆盖；detached HEAD 时回退到 master。
 0.1.1 — 入口调整：点击顶部当前分支弹出的分支菜单里新增「推送到 Gerrit…」，紧挨原生的 更新项目 / 提交 / 推送 入口；命令标题改为「推送到 Gerrit…」。原右侧主工具栏图标已移除，可通过 Customize Main Toolbar 把本命令添加到左侧 VCS 控件旁。
 0.1.0 — 首个版本：refs/for 自动组装（reviewers/cc/topic/hashtags/wip）、提交列表与 Change-Id 检查、推送结果与链接提取。"""
 categories = ["vcs", "tools"]
@@ -41,6 +43,12 @@ title = "推送到 Gerrit…"
 category = "Gerrit Push"
 icon = "icon.svg"
 
+[[contributes.commands]]
+id = "commit-and-push"
+title = "提交并推送 Gerrit…"
+category = "Gerrit Push"
+icon = "icon.svg"
+
 [[contributes.menus]]
 menu = "tools"
 command = "open-push"
@@ -50,10 +58,24 @@ command = "open-push"
 menu = "git.branches.popup"
 command = "open-push"
 
+# 提交工具窗口 / 提交对话框消息上方工具栏：一步提交并推送到 Gerrit（API 1.3+）
+[[contributes.menus]]
+menu = "commit.message"
+command = "commit-and-push"
+
+[[contributes.menus]]
+menu = "tools"
+command = "commit-and-push"
+
 [[contributes.keymaps]]
 command = "open-push"
 key = "Ctrl+Alt+Shift+G"
 mac = "Meta+Alt+Shift+G"
+
+[[contributes.keymaps]]
+command = "commit-and-push"
+key = "Ctrl+Alt+Shift+H"
+mac = "Meta+Alt+Shift+H"
 
 [[contributes.dialogs]]
 id = "push"

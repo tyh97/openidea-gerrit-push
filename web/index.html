@@ -74,7 +74,18 @@
           </div>
         </section>
 
-        <section class="card grow">
+        <section class="card grow hidden" id="pendingCard">
+          <div class="card-head">
+            <h3>待提交的改动</h3>
+            <span class="counter" id="pendingSummary"></span>
+          </div>
+          <div id="pendingNotice"></div>
+          <div class="pending-message" id="pendingMessage"></div>
+          <div id="pendingFiles" class="pending-files"></div>
+          <div class="hint small">点击「提交并推送 Gerrit」会先按提交窗口的勾选与提交信息执行提交（运行 Git 钩子，生成 Change-Id），成功后立即推送到 Gerrit 评审。</div>
+        </section>
+
+        <section class="card grow" id="commitsCard">
           <div class="card-head">
             <h3>提交</h3>
             <span class="counter" id="commitSummary"></span>

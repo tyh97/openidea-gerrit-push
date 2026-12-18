@@ -8,7 +8,7 @@ mod git;
 use gerrit::PushForm;
 use git::{CommitInfo, RemoteInfo};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, Plugin, host, register_plugin};
+use openidea_plugin::{CommitDraft, Error, Invocation, Plugin, host, register_plugin};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,6 +57,27 @@ struct State {
     missing_change_ids: Vec<String>,
     hook_hint: String,
     form: FormDefaults,
+    pending: Option<PendingView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingChangeView {
+    path: String,
+    old_path: Option<String>,
+    status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingView {
+    message: String,
+    subject: String,
+    amend: bool,
+    repo: String,
+    file_count: usize,
+    changes: Vec<PendingChangeView>,
+    warning: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -107,11 +128,15 @@ struct PushResult {
     duration_ms: u64,
     destination: Option<String>,
     refspec: Option<String>,
+    committed: bool,
+    commit_hash: Option<String>,
 }
 
 #[derive(Default)]
 struct GerritPush {
     prefs: Option<Prefs>,
+    /// The Commit window draft captured when `commit-and-push` was invoked.
+    pending: Option<CommitDraft>,
 }
 
 fn now_ms() -> u64 {
@@ -173,6 +198,46 @@ impl GerritPush {
         self.save_prefs(prefs);
     }
 
+    fn pending_view(&self, repo_hint: &str) -> Option<PendingView> {
+        let draft = self.pending.as_ref()?;
+        let mut roots: Vec<String> = Vec::new();
+        for change in &draft.changes {
+            let root = normalize_root(&change.repository);
+            if !root.is_empty() && !roots.iter().any(|r| same_root(r, &root)) {
+                roots.push(root);
+            }
+        }
+        let repo = roots.first().cloned().unwrap_or_else(|| repo_hint.to_string());
+        let mut warnings: Vec<String> = Vec::new();
+        if roots.len() > 1 {
+            warnings.push(format!("提交窗口的改动来自 {} 个仓库，本插件一次只支持提交并推送一个仓库。", roots.len()));
+        }
+        if draft.changes.iter().any(|c| c.truncated) {
+            warnings.push("有文件的改动摘要超过 1 MiB 上限，无法一步提交并推送，请改用原生提交后再推送 Gerrit。".into());
+        }
+        if draft.message.trim().is_empty() && !draft.amend {
+            warnings.push("提交信息为空：请先在提交窗口填写提交信息。".into());
+        }
+        let changes = draft
+            .changes
+            .iter()
+            .map(|c| {
+                let path = git::relative_to_repo(&repo, &c.path).unwrap_or_else(|| c.path.clone());
+                let old_path = c.old_path.as_deref().and_then(|p| git::relative_to_repo(&repo, p));
+                PendingChangeView { path, old_path, status: c.status.clone() }
+            })
+            .collect();
+        Some(PendingView {
+            message: draft.message.clone(),
+            subject: git::first_line(&draft.message).unwrap_or_default(),
+            amend: draft.amend,
+            repo,
+            file_count: draft.changes.len(),
+            changes,
+            warning: if warnings.is_empty() { None } else { Some(warnings.join(" ")) },
+        })
+    }
+
     fn build_state(
         &mut self,
         ctx: &Invocation,
@@ -199,7 +264,24 @@ impl GerritPush {
             state.fatal = Some("未在当前项目中找到 Git 仓库。请确认项目已打开且处于受信任模式。".into());
             return state;
         }
-        let repo = if !repo_override.trim().is_empty() && state.repos.iter().any(|r| same_root(r, repo_override)) {
+        let pending_match = self
+            .pending
+            .as_ref()
+            .and_then(|d| {
+                let mut roots: Vec<String> = Vec::new();
+                for change in &d.changes {
+                    let root = normalize_root(&change.repository);
+                    if !root.is_empty() && !roots.iter().any(|r| same_root(r, &root)) {
+                        roots.push(root);
+                    }
+                }
+                if roots.len() == 1 { roots.pop() } else { None }
+            })
+            .and_then(|root| state.repos.iter().find(|r| same_root(r, &root)).cloned())
+            .map(|r| normalize_root(&r));
+        let repo = if let Some(found) = pending_match {
+            found
+        } else if !repo_override.trim().is_empty() && state.repos.iter().any(|r| same_root(r, repo_override)) {
             normalize_root(repo_override)
         } else if !prefs.last_repo.is_empty() && state.repos.iter().any(|r| same_root(r, &prefs.last_repo)) {
             normalize_root(&prefs.last_repo)
@@ -223,8 +305,10 @@ impl GerritPush {
         match git::head_commit(&repo) {
             Ok(head) => state.head = head,
             Err(_) => {
-                state.fatal = Some("当前分支还没有任何提交，暂无可推送的内容。".into());
-                return state;
+                if self.pending.is_none() {
+                    state.fatal = Some("当前分支还没有任何提交，暂无可推送的内容。".into());
+                    return state;
+                }
             }
         }
         state.branches = git::branches(&repo, &state.remote);
@@ -243,6 +327,19 @@ impl GerritPush {
             .map(|r| if !r.push_url.trim().is_empty() { r.push_url.as_str() } else { r.fetch_url.as_str() })
             .unwrap_or("");
         state.hook_hint = hook_hint(remote_url);
+        state.pending = self.pending_view(&repo);
+        if let Some(pending) = &mut state.pending {
+            if !state.repos.iter().any(|r| same_root(r, &pending.repo)) {
+                let warning = format!(
+                    "提交窗口的仓库 `{}` 不在当前项目已识别的仓库中，无法一步提交并推送。",
+                    pending.repo
+                );
+                pending.warning = Some(match pending.warning.take() {
+                    Some(rest) => format!("{rest} {warning}"),
+                    None => warning,
+                });
+            }
+        }
         state
     }
 
@@ -281,6 +378,13 @@ impl GerritPush {
             "push" => {
                 let req: PushReq = serde_json::from_value(value).unwrap_or_default();
                 let resp = self.push_response(&req, ctx);
+                if let Ok(v) = serde_json::to_value(&resp) {
+                    post(v);
+                }
+            }
+            "commit-push" => {
+                let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                let resp = self.commit_push_response(&req, ctx);
                 if let Ok(v) = serde_json::to_value(&resp) {
                     post(v);
                 }
@@ -367,11 +471,190 @@ impl GerritPush {
                     duration_ms: now_ms().saturating_sub(started),
                     destination,
                     refspec: Some(spec),
+                    committed: false,
+                    commit_hash: None,
                 }
             }
             Err(e) => {
                 let message = format!("执行 git push 失败：{e}");
                 failed_result(req.id, message, command, destination, Some(spec), started)
+            }
+        }
+    }
+
+    fn commit_push_response(&mut self, req: &PushReq, ctx: &Invocation) -> PushResult {
+        let started = now_ms();
+        let form = &req.form;
+        let fail = |message: String| -> PushResult {
+            PushResult {
+                op: "push-result",
+                id: req.id,
+                ok: false,
+                error: Some(message.clone()),
+                summary: message,
+                output: String::new(),
+                links: Vec::new(),
+                command: String::new(),
+                exit_code: None,
+                duration_ms: now_ms().saturating_sub(started),
+                destination: None,
+                refspec: None,
+                committed: false,
+                commit_hash: None,
+            }
+        };
+        let built = match gerrit::build_ref(form) {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let repo = normalize_root(&form.repo);
+        let remote = form.remote.trim().to_string();
+        if repo.is_empty() {
+            return fail("请选择仓库".into());
+        }
+        if remote.is_empty() {
+            return fail("请选择远端".into());
+        }
+        if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
+            return fail("远端名称无效".into());
+        }
+        let Some(project) = ctx.project() else {
+            return fail("没有打开的项目".into());
+        };
+        let repos = discover_repos(&project, &project.root().unwrap_or_default());
+        if !repos.iter().any(|r| same_root(r, &repo)) {
+            return fail("所选仓库不在当前项目中，已拒绝执行。".into());
+        }
+        let remotes = git::remotes(&repo).unwrap_or_default();
+        if !remotes.iter().any(|r| r.name == remote) {
+            return fail(format!("远端 `{remote}` 不存在"));
+        }
+        let Some(draft) = self.pending.clone() else {
+            return fail("当前没有待提交的改动：请关闭本窗口，从提交窗口消息上方的「提交并推送 Gerrit…」按钮重新打开。".into());
+        };
+        if let Ok(Some(current)) = host::pending_commit() {
+            if current.revision != draft.revision || current.message != draft.message || current.amend != draft.amend {
+                return fail("提交窗口中的改动或提交信息已发生变化，请关闭本窗口后重新执行「提交并推送 Gerrit…」。".into());
+            }
+        }
+        let mut change_repos: Vec<String> = Vec::new();
+        for change in &draft.changes {
+            let root = normalize_root(&change.repository);
+            if !root.is_empty() && !change_repos.iter().any(|r| same_root(r, &root)) {
+                change_repos.push(root);
+            }
+        }
+        if change_repos.len() > 1 {
+            return fail("提交窗口的改动来自多个仓库，本插件一次只支持单仓库提交并推送。".into());
+        }
+        if let Some(root) = change_repos.first() {
+            if !same_root(root, &repo) {
+                return fail(format!("提交窗口的仓库（{root}）与当前选择的仓库不一致，请重新打开窗口。"));
+            }
+        }
+        if draft.changes.is_empty() && !draft.amend {
+            return fail("提交窗口中没有已勾选的改动。".into());
+        }
+        if draft.message.trim().is_empty() && !draft.amend {
+            return fail("提交信息为空：请先在提交窗口填写提交信息。".into());
+        }
+
+        let destination = Some(built.destination.clone());
+        let source = "HEAD";
+        let spec = gerrit::refspec(source, &built.destination);
+        let command = gerrit::command_preview(&remote, source, &built.destination);
+        let task = host::begin_task("Commit & Push to Gerrit", false);
+        task.report(0, Some(3), Some("正在提交…"));
+        let outcome = match git::commit_draft(&repo, &draft) {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                task.report(1, Some(3), Some("提交失败"));
+                drop(task);
+                return PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok: false,
+                    error: Some(failure.error.clone()),
+                    summary: failure.error,
+                    output: clip_output(&failure.output),
+                    links: Vec::new(),
+                    command,
+                    exit_code: None,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination,
+                    refspec: Some(spec),
+                    committed: false,
+                    commit_hash: None,
+                };
+            }
+        };
+        // The commit exists now: this dialog is no longer a commit-and-push one.
+        self.pending = None;
+        task.report(1, Some(3), Some("提交完成，正在推送到 Gerrit…"));
+        let pushed = git::push(&repo, &remote, &spec);
+        task.report(3, Some(3), Some("完成"));
+        drop(task);
+        self.save_prefs_from_form(form);
+
+        let short = outcome.short_hash.clone();
+        let mut combined = outcome.output.trim().to_string();
+        match pushed {
+            Ok(out) => {
+                let ok = out.status == Some(0);
+                let push_output = compose_output(&out.stdout, &out.stderr);
+                if !push_output.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push_str("\n\n");
+                    }
+                    combined.push_str(&push_output);
+                }
+                let output = clip_output(&combined);
+                let links = extract_links(&output);
+                let error = if ok { None } else { Some(friendly_error(&output)) };
+                let summary = if ok {
+                    if links.is_empty() {
+                        format!("已提交 {short} 并推送到 Gerrit")
+                    } else {
+                        format!("已提交 {short}，推送成功，已创建/更新 {} 个 Change", links.len())
+                    }
+                } else {
+                    format!("已提交 {short}，但推送失败：{}", error.clone().unwrap_or_default())
+                };
+                PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok,
+                    error,
+                    summary,
+                    output,
+                    links,
+                    command,
+                    exit_code: out.status,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination,
+                    refspec: Some(spec),
+                    committed: true,
+                    commit_hash: Some(outcome.hash),
+                }
+            }
+            Err(e) => {
+                let message = format!("已提交 {short}，但执行 git push 失败：{e}");
+                PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok: false,
+                    error: Some(message.clone()),
+                    summary: message,
+                    output: clip_output(&combined),
+                    links: Vec::new(),
+                    command,
+                    exit_code: None,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination,
+                    refspec: Some(spec),
+                    committed: true,
+                    commit_hash: Some(outcome.hash),
+                }
             }
         }
     }
@@ -398,6 +681,8 @@ fn failed_result(
         duration_ms: now_ms().saturating_sub(started),
         destination,
         refspec,
+        committed: false,
+        commit_hash: None,
     }
 }
 
@@ -555,6 +840,18 @@ fn compose_output(stdout: &str, stderr: &str) -> String {
     out
 }
 
+fn clip_output(text: &str) -> String {
+    const MAX: usize = 20_000;
+    let trimmed = text.trim();
+    if trimmed.chars().count() > MAX {
+        let mut cut: String = trimmed.chars().take(MAX).collect();
+        cut.push_str("\n…（输出过长，已截断）");
+        cut
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn extract_links(text: &str) -> Vec<String> {
     let mut links: Vec<String> = Vec::new();
     for raw in text.split_whitespace() {
@@ -609,9 +906,56 @@ impl Plugin for GerritPush {
                 if ctx.project().is_none() {
                     return Err(Error::Failed("请先打开一个项目".into()));
                 }
+                self.pending = None;
                 host::reveal_view(VIEW)?;
                 // When the dialog was already open, reveal does nothing; ask it to
                 // reload the repository state so the window reflects the current branch.
+                let _ = host::post_view_message(VIEW, "{\"op\":\"reload\"}");
+                Ok(None)
+            }
+            "commit-and-push" => {
+                if ctx.project().is_none() {
+                    return Err(Error::Failed("请先打开一个项目".into()));
+                }
+                self.pending = None;
+                let draft = match host::pending_commit() {
+                    Ok(Some(draft)) => draft,
+                    Ok(None) => {
+                        return Err(Error::Failed(
+                            "当前没有待提交的改动：请先在提交窗口勾选要提交的文件并填写提交信息。".into(),
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(Error::Failed(format!(
+                            "无法读取提交窗口的待提交内容（{e}）：请从提交窗口消息上方的「提交并推送 Gerrit…」按钮执行。"
+                        )))
+                    }
+                };
+                if draft.changes.is_empty() && !draft.amend {
+                    return Err(Error::Failed(
+                        "提交窗口中没有已勾选的改动：请勾选要提交的文件后再点「提交并推送 Gerrit…」。".into(),
+                    ));
+                }
+                if draft.message.trim().is_empty() && !draft.amend {
+                    return Err(Error::Failed(
+                        "请先在提交窗口填写提交信息，再点「提交并推送 Gerrit…」。".into(),
+                    ));
+                }
+                let mut roots: Vec<String> = Vec::new();
+                for change in &draft.changes {
+                    let root = normalize_root(&change.repository);
+                    if !root.is_empty() && !roots.iter().any(|r| same_root(r, &root)) {
+                        roots.push(root);
+                    }
+                }
+                if roots.len() > 1 {
+                    return Err(Error::Failed(format!(
+                        "当前提交包含多个仓库的改动（{}），不支持一步提交并推送；请先使用原生提交，再通过「推送到 Gerrit…」推送。",
+                        roots.join("、")
+                    )));
+                }
+                self.pending = Some(draft);
+                host::reveal_view(VIEW)?;
                 let _ = host::post_view_message(VIEW, "{\"op\":\"reload\"}");
                 Ok(None)
             }
@@ -848,5 +1192,145 @@ mod tests {
         assert!(!runs.iter().any(|run| {
             run.args.iter().any(|a| a == "refs/remotes/origin/master^{commit}")
         }));
+    }
+
+    fn sample_change() -> openidea_plugin::CommitChange {
+        openidea_plugin::CommitChange {
+            repository: "/work/proj".into(),
+            path: "/work/proj/src/a.rs".into(),
+            old_path: None,
+            status: "modified".into(),
+            diff: Some("@@ -1,1 +1,1 @@\n-old\n+new".into()),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn pending_view_summarizes_the_commit_window_draft() {
+        let draft = CommitDraft {
+            revision: 3,
+            message: "feat: one-step push\n\nbody".into(),
+            amend: false,
+            changes: vec![sample_change()],
+        };
+        let plugin = GerritPush { prefs: None, pending: Some(draft) };
+        let view = plugin.pending_view("/work/proj").expect("pending view");
+        assert_eq!(view.subject, "feat: one-step push");
+        assert_eq!(view.file_count, 1);
+        assert_eq!(view.repo, "/work/proj");
+        assert_eq!(view.changes[0].path, "src/a.rs");
+        assert_eq!(view.changes[0].status, "modified");
+        assert!(view.warning.is_none());
+    }
+
+    #[test]
+    fn commit_push_commits_the_draft_then_pushes_to_gerrit() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        let commit_stdin = Rc::new(RefCell::new(String::new()));
+        let capture = commit_stdin.clone();
+        host.on_process("git", move |args, stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("remote -v") {
+                out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("rev-parse --verify --quiet HEAD") {
+                out(0, "1111111111111111111111111111111111111111\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.contains("apply --cached") {
+                out(0, "", "")
+            } else if joined.contains(" commit ") {
+                if let Some(text) = stdin {
+                    *capture.borrow_mut() = text.to_string();
+                }
+                out(0, "[master 2222222] feat: test\n 1 file changed, 1 insertion(+), 1 deletion(-)\n", "")
+            } else if joined.contains("reset -q HEAD") {
+                out(0, "", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(0, "2222222222222222222222222222222222222222\n", "")
+            } else if joined.contains(" push ") {
+                out(0, "", "To ssh://u@gerrit.example.com:29418/team/proj.git\n * [new branch] HEAD -> refs/for/master\nremote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\n")
+            } else {
+                out(1, "", "unexpected git call: ")
+            }
+        });
+
+        let draft = CommitDraft {
+            revision: 9,
+            message: "feat: test".into(),
+            amend: false,
+            changes: vec![sample_change()],
+        };
+        host.set_commit_draft(Some(draft.clone()));
+        let mut plugin = GerritPush { prefs: None, pending: Some(draft) };
+        let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
+        let result = plugin.commit_push_response(&PushReq { id: 11, form }, &host.invocation());
+
+        assert!(result.ok, "{}", result.summary);
+        assert!(result.committed);
+        assert_eq!(result.commit_hash.as_deref(), Some("2222222222222222222222222222222222222222"));
+        assert_eq!(result.links, vec!["https://gerrit.example.com/c/team/proj/+/12345".to_string()]);
+        assert!(result.summary.contains("已提交 2222222"));
+        assert_eq!(commit_stdin.borrow().as_str(), "feat: test");
+        assert!(plugin.pending.is_none());
+
+        let runs = host.process_runs();
+        let apply = runs.iter().find(|r| r.args.iter().any(|a| a == "apply")).expect("git apply ran");
+        assert!(apply.env.iter().any(|(k, v)| k == "GIT_INDEX_FILE" && v.ends_with("openidea-gerrit-push-index")));
+        let commit = runs.iter().find(|r| r.args.iter().any(|a| a == "commit")).expect("git commit ran");
+        assert!(commit.env.iter().any(|(k, _)| k == "GIT_INDEX_FILE"));
+        assert!(commit.args.contains(&"--cleanup=whitespace".to_string()));
+        assert!(commit.args.contains(&"-F".to_string()));
+        let push = runs.iter().find(|r| r.args.iter().any(|a| a == "push")).expect("git push ran");
+        assert!(push.args.iter().any(|a| a == "HEAD:refs/for/master"));
+    }
+
+    #[test]
+    fn commit_push_rejects_a_changed_commit_draft() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(0, "origin\thttps://gerrit.example.com/team/proj.git (fetch)\norigin\thttps://gerrit.example.com/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        let draft = CommitDraft {
+            revision: 1,
+            message: "feat: test".into(),
+            amend: false,
+            changes: vec![sample_change()],
+        };
+        let edited = CommitDraft { revision: 2, ..draft.clone() };
+        host.set_commit_draft(Some(edited));
+        let mut plugin = GerritPush { prefs: None, pending: Some(draft) };
+        let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
+        let result = plugin.commit_push_response(&PushReq { id: 12, form }, &host.invocation());
+        assert!(!result.ok);
+        assert!(!result.committed);
+        assert!(result.error.unwrap_or_default().contains("已发生变化"));
+        assert!(plugin.pending.is_some());
     }
 }

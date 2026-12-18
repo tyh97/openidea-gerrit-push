@@ -24,6 +24,12 @@
     commitSummary: $("commitSummary"),
     commitsNotice: $("commitsNotice"),
     commitList: $("commitList"),
+    commitsCard: $("commitsCard"),
+    pendingCard: $("pendingCard"),
+    pendingSummary: $("pendingSummary"),
+    pendingNotice: $("pendingNotice"),
+    pendingMessage: $("pendingMessage"),
+    pendingFiles: $("pendingFiles"),
     reviewers: $("reviewers"),
     cc: $("cc"),
     topic: $("topic"),
@@ -64,6 +70,8 @@
     result: null,
     loading: true,
     fatal: null,
+    mode: "push",
+    lastResultCommitted: false,
   };
 
   let previewTimer = 0;
@@ -230,6 +238,53 @@
     return node;
   }
 
+  function statusLabel(status) {
+    const labels = {
+      added: "新增",
+      modified: "修改",
+      deleted: "删除",
+      renamed: "重命名",
+      copied: "复制",
+      "type-changed": "类型变更",
+    };
+    return labels[status] || status || "变更";
+  }
+
+  function renderPending() {
+    const pending = s.sel && s.sel.pending;
+    const commitMode = !!pending;
+    s.mode = commitMode ? "commit" : "push";
+    show(el.pendingCard, commitMode);
+    show(el.commitsCard, !commitMode);
+    if (!commitMode) return;
+    el.pendingNotice.innerHTML = "";
+    if (pending.warning) el.pendingNotice.appendChild(noticeNode("warn", pending.warning));
+    setText(el.pendingSummary, (pending.amend ? "Amend · " : "") + (pending.fileCount || 0) + " 个文件");
+    setText(el.pendingMessage, pending.message ? pending.message : "（提交信息为空）");
+    el.pendingMessage.title = pending.message || "";
+    el.pendingFiles.innerHTML = "";
+    const files = pending.changes || [];
+    if (!files.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-commits";
+      empty.textContent = pending.amend ? "没有文件改动（仅修改提交信息 / Amend）" : "没有文件改动";
+      el.pendingFiles.appendChild(empty);
+    }
+    for (const file of files) {
+      const row = document.createElement("div");
+      row.className = "pending-file";
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = statusLabel(file.status);
+      const code = document.createElement("code");
+      code.textContent = file.oldPath && file.oldPath !== file.path ? file.oldPath + " → " + file.path : file.path;
+      code.title = code.textContent;
+      row.appendChild(badge);
+      row.appendChild(code);
+      el.pendingFiles.appendChild(row);
+    }
+  }
+
   function renderCommits() {
     const sel = s.sel || {};
     const commits = sel.commits || [];
@@ -393,7 +448,7 @@
       repo: s.sel && s.sel.repo ? s.sel.repo : "",
       remote: s.sel ? s.sel.remote : "",
       target: el.targetInput.value,
-      tip: s.tip || null,
+      tip: s.mode === "commit" ? null : s.tip || null,
       reviewers: el.reviewers.value,
       cc: el.cc.value,
       topic: el.topic.value,
@@ -403,6 +458,8 @@
   }
 
   function updatePushEnabled() {
+    const commitMode = s.mode === "commit";
+    const pending = s.sel && s.sel.pending;
     let disabled = false;
     if (s.pushing) {
       disabled = true;
@@ -414,6 +471,12 @@
       disabled = true;
     } else if (s.previewPending || !s.preview.destination || s.preview.error) {
       disabled = true;
+    } else if (commitMode) {
+      if (!pending || pending.warning) disabled = true;
+      else if (!pending.message || !pending.message.trim()) {
+        if (!pending.amend) disabled = true;
+      }
+      if (pending && !(pending.changes || []).length && !pending.amend) disabled = true;
     } else {
       const inc = includedCommits();
       if (!inc.length) disabled = true;
@@ -421,17 +484,31 @@
     }
     el.btnPush.disabled = disabled;
     el.btnPush.classList.toggle("busy", s.pushing);
-    el.btnPush.textContent = s.pushing ? "推送中…" : "推送到 Gerrit";
+    if (s.pushing) el.btnPush.textContent = commitMode ? "提交并推送中…" : "推送中…";
+    else el.btnPush.textContent = commitMode ? "提交并推送 Gerrit" : "推送到 Gerrit";
 
     if (s.fatal || !s.sel) return;
     if (s.pushing) {
-      setStatus("正在推送到 Gerrit，请稍候…", "");
+      setStatus(commitMode ? "正在提交并推送到 Gerrit，请稍候…" : "正在推送到 Gerrit，请稍候…", "");
     } else if (s.loading) {
       setStatus("正在读取仓库信息…", "");
+    } else if (commitMode && pending && pending.warning) {
+      setStatus(pending.warning, "error");
     } else if (s.preview.error) {
       setStatus(s.preview.error, "error");
     } else if (!el.targetInput.value.trim()) {
       setStatus("请填写目标分支", "error");
+    } else if (commitMode) {
+      if (s.previewPending) {
+        setStatus(
+          "将先提交 " + (pending.fileCount || 0) + " 个文件，再推送到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value),
+          ""
+        );
+      } else if (s.preview.destination) {
+        setStatus("将先提交 " + (pending.fileCount || 0) + " 个文件，再推送到 " + s.sel.remote + " · " + s.preview.destination, "");
+      } else {
+        setStatus("", "");
+      }
     } else if (!(s.sel.commits || []).length) {
       setStatus("没有可推送的提交", "");
     } else {
@@ -451,6 +528,7 @@
 
   function renderAll() {
     renderChips();
+    renderPending();
     renderCommits();
     updatePreviewUI();
     updatePushEnabled();
@@ -509,6 +587,7 @@
     s.fatal = null;
     s.pushing = false;
     s.result = null;
+    s.lastResultCommitted = false;
     s.lastStateId = 0;
     document.body.classList.remove("result-mode");
     show(el.resultView, false);
@@ -517,6 +596,7 @@
     show(el.fatal, false);
     show(el.main, false);
     show(el.btnBack, false);
+    el.btnBack.textContent = "返回修改";
     show(el.btnPush, true);
     el.btnClose.textContent = "取消";
     el.btnRefresh.disabled = true;
@@ -534,6 +614,8 @@
     s.loading = false;
     s.sel = st;
     s.fatal = st.fatal || null;
+    const commitMode = !!st.pending;
+    s.mode = commitMode ? "commit" : "push";
     el.btnRefresh.disabled = false;
     el.btnRefresh.classList.remove("busy");
 
@@ -547,6 +629,7 @@
       show(el.resultView, false);
       show(el.formView, true);
       show(el.btnBack, false);
+      el.btnBack.textContent = "返回修改";
       show(el.btnPush, true);
       el.btnClose.textContent = "取消";
       const form = st.form || {};
@@ -569,6 +652,7 @@
       show(el.repoSelect, true);
       show(el.repoSingle, false);
       el.repoSelect.value = st.repo;
+      el.repoSelect.disabled = commitMode;
     } else {
       show(el.repoSelect, false);
       show(el.repoSingle, true);
@@ -645,20 +729,24 @@
     s.pushing = true;
     s.pushId += 1;
     updatePushEnabled();
-    send({ op: "push", id: s.pushId, form: collectForm() });
+    send({ op: s.mode === "commit" ? "commit-push" : "push", id: s.pushId, form: collectForm() });
   }
 
   function showResult(msg) {
     s.result = msg;
+    s.lastResultCommitted = !!msg.committed;
     document.body.classList.add("result-mode");
     show(el.formView, false);
     show(el.resultView, true);
-    show(el.btnBack, true);
+    show(el.btnBack, msg.committed ? !msg.ok : true);
+    el.btnBack.textContent = msg.committed && !msg.ok ? "继续推送" : "返回修改";
     show(el.btnPush, false);
     el.btnClose.textContent = "关闭";
     el.resultView.classList.toggle("fail", !msg.ok);
     el.resultIcon.textContent = msg.ok ? "✓" : "✕";
-    el.resultTitle.textContent = msg.ok ? "推送成功" : "推送失败";
+    el.resultTitle.textContent = msg.ok
+      ? (msg.committed ? "提交并推送成功" : "推送成功")
+      : (msg.committed ? "已提交，推送失败" : s.mode === "commit" ? "提交失败" : "推送失败");
     const duration = formatDuration(msg.durationMs);
     el.resultSubtitle.textContent = msg.ok
       ? (msg.summary || "推送完成") + (duration ? " · 用时 " + duration : "")
@@ -682,7 +770,10 @@
       row.appendChild(btn);
       el.resultLinks.appendChild(row);
     }
-    setStatus(msg.ok ? "推送成功" : (msg.error || "推送失败"), msg.ok ? "ok" : "error");
+    setStatus(
+      msg.ok ? (msg.committed ? "提交并推送成功" : "推送成功") : (msg.error || "推送失败"),
+      msg.ok ? "ok" : "error"
+    );
     el.resultView.scrollTop = 0;
   }
 
@@ -693,10 +784,16 @@
   }
 
   function backToForm() {
+    if (s.lastResultCommitted) {
+      s.lastResultCommitted = false;
+      reload();
+      return;
+    }
     document.body.classList.remove("result-mode");
     show(el.resultView, false);
     show(el.formView, true);
     show(el.btnBack, false);
+    el.btnBack.textContent = "返回修改";
     show(el.btnPush, true);
     el.btnClose.textContent = "取消";
     requestPreview();

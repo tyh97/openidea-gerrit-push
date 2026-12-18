@@ -1,7 +1,8 @@
 //! Thin wrappers around the local `git` CLI through the `process:git` capability,
 //! plus pure parsers that are unit-tested against the SDK mock host.
 
-use openidea_plugin::{Error, ProcessOutput};
+use openidea_plugin::host::{self, Command};
+use openidea_plugin::{CommitDraft, Error, ProcessOutput};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -254,6 +255,289 @@ pub fn push(repo: &str, remote: &str, refspec: &str) -> Result<ProcessOutput, Er
     git(repo, &["push", remote, refspec])
 }
 
+/// What a successful `commit_draft` created.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitOutcome {
+    pub hash: String,
+    pub short_hash: String,
+    /// What `git commit` printed (hook output, the commit summary).
+    pub output: String,
+}
+
+/// A failed commit: a user-facing reason plus any raw Git output.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitFailure {
+    pub error: String,
+    pub output: String,
+}
+
+impl CommitFailure {
+    fn message(message: impl Into<String>) -> Self {
+        Self { error: message.into(), output: String::new() }
+    }
+}
+
+fn args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|a| a.to_string()).collect()
+}
+
+/// Runs `git -C <repo> ...` with an appended environment variable and optional stdin.
+fn git_with(
+    repo: &str,
+    argv: &[String],
+    env: Option<(&str, &str)>,
+    stdin: Option<&str>,
+) -> Result<ProcessOutput, Error> {
+    let mut command = Command::new("git").arg("-C").arg(repo).args(argv);
+    if let Some((name, value)) = env {
+        command = command.env(name, value);
+    }
+    host::run_command(&command, None, stdin)
+}
+
+fn normalized_path(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+/// Repository-relative path, accepting the absolute path the host reports in
+/// `CommitChange::path` or an already relative one.
+pub fn relative_to_repo(repo: &str, path: &str) -> Option<String> {
+    let root = normalized_path(repo);
+    let full = path.replace('\\', "/");
+    if full.is_empty() {
+        return None;
+    }
+    if root.is_empty() {
+        return Some(full.trim_start_matches('/').to_string());
+    }
+    if full.len() > root.len() && full.is_char_boundary(root.len()) {
+        let prefix = &full[..root.len()];
+        if prefix.eq_ignore_ascii_case(&root) && full.as_bytes().get(root.len()) == Some(&b'/') {
+            return Some(full[root.len() + 1..].to_string());
+        }
+    }
+    if full.starts_with('/') || (full.len() > 1 && full.as_bytes().get(1) == Some(&b':')) {
+        return None;
+    }
+    Some(full.trim_start_matches("./").to_string())
+}
+
+fn safe_rel(rel: &str) -> bool {
+    !rel.is_empty() && !rel.split('/').any(|part| part.is_empty() || part == ".." || part == ".") && !rel.contains('\0')
+}
+
+fn quote_path(path: &str) -> String {
+    let needs_quotes = path.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'));
+    if !needs_quotes {
+        return path.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Builds a patch `git apply --cached` can apply to an index seeded at HEAD.
+/// The host's diff usually carries file headers already; when it only has the
+/// hunks (starting at `@@`), the `diff --git` / `---` / `+++` lines are added.
+fn apply_patch(rel: &str, diff: &str) -> String {
+    let first_hunk = diff.find("\n@@").unwrap_or(diff.len());
+    let head = &diff[..first_hunk.min(diff.len())];
+    let trimmed = head.trim_start();
+    let has_header = trimmed.starts_with("diff --git ")
+        || trimmed.starts_with("--- ")
+        || head.contains("\n--- ");
+    let mut out = String::new();
+    if !has_header {
+        let quoted = quote_path(rel);
+        out.push_str(&format!("diff --git a/{quoted} b/{quoted}\n--- a/{quoted}\n+++ b/{quoted}\n"));
+    }
+    out.push_str(diff);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn stage_paths(repo: &str, paths: &[String], env: (&str, &str)) -> Result<(), CommitFailure> {
+    let mut argv = args(&["--literal-pathspecs", "add", "-A", "-f", "--"]);
+    argv.extend(paths.iter().cloned());
+    let out = git_with(repo, &argv, Some(env), None)
+        .map_err(|e| CommitFailure::message(format!("暂存改动失败：{e}")))?;
+    if out.status != Some(0) {
+        let detail = crate::compose_output(&out.stdout, &out.stderr);
+        return Err(CommitFailure {
+            error: format!("暂存改动失败：{}", first_line(&detail).unwrap_or_else(|| "git add 失败".into())),
+            output: detail,
+        });
+    }
+    Ok(())
+}
+
+fn commit_error_message(output: &str) -> String {
+    let lower = output.to_lowercase();
+    if lower.contains("please tell me who you are") || lower.contains("unable to auto-detect email address") {
+        return "Git 提交身份未配置：请先设置 git config user.name 和 git config user.email。".into();
+    }
+    if lower.contains("nothing to commit") {
+        return "没有可提交的改动。".into();
+    }
+    match first_line(output) {
+        Some(line) => format!("git commit 失败：{line}"),
+        None => "git commit 失败".into(),
+    }
+}
+
+/// Commits exactly what the Commit window holds (message, included files and
+/// hunks, Amend) through a temporary index seeded at HEAD, then aligns the real
+/// index for the committed paths. Git hooks run normally, so a Gerrit
+/// `commit-msg` hook adds the Change-Id. The working tree and the real index are
+/// untouched until the commit itself succeeds.
+pub fn commit_draft(repo: &str, draft: &CommitDraft) -> Result<CommitOutcome, CommitFailure> {
+    if draft.changes.is_empty() && !draft.amend {
+        return Err(CommitFailure::message("提交窗口中没有已勾选的改动。"));
+    }
+    if !draft.amend && draft.message.trim().is_empty() {
+        return Err(CommitFailure::message("提交信息为空：请先在提交窗口填写提交信息。"));
+    }
+    for change in &draft.changes {
+        if change.truncated {
+            let name = relative_to_repo(repo, &change.path).unwrap_or_else(|| change.path.clone());
+            return Err(CommitFailure::message(format!(
+                "`{name}` 的改动摘要超过 1 MiB 上限，无法一步提交并推送；请改用原生提交后再推送 Gerrit。"
+            )));
+        }
+    }
+
+    let dir_out = git_with(repo, &args(&["rev-parse", "--absolute-git-dir"]), None, None)
+        .map_err(|e| CommitFailure::message(format!("无法定位 Git 目录：{e}")))?;
+    if dir_out.status != Some(0) {
+        return Err(CommitFailure::message(format!(
+            "无法定位 Git 目录：{}",
+            first_line(&dir_out.stderr).unwrap_or_default()
+        )));
+    }
+    let git_dir = normalized_path(dir_out.stdout.trim());
+    if git_dir.is_empty() {
+        return Err(CommitFailure::message("无法定位 Git 目录"));
+    }
+    let index_path = format!("{git_dir}/openidea-gerrit-push-index");
+    let env = ("GIT_INDEX_FILE", index_path.as_str());
+
+    let head_out = git_with(repo, &args(&["rev-parse", "--verify", "--quiet", "HEAD"]), None, None)
+        .map_err(|e| CommitFailure::message(format!("读取 HEAD 失败：{e}")))?;
+    let seed_args = if head_out.status == Some(0) { args(&["read-tree", "HEAD"]) } else { args(&["read-tree", "--empty"]) };
+    let seed = git_with(repo, &seed_args, Some(env), None)
+        .map_err(|e| CommitFailure::message(format!("初始化提交索引失败：{e}")))?;
+    if seed.status != Some(0) {
+        return Err(CommitFailure::message(format!(
+            "初始化提交索引失败：{}",
+            first_line(&seed.stderr).unwrap_or_default()
+        )));
+    }
+
+    let mut touched: Vec<String> = Vec::new();
+    for change in &draft.changes {
+        let rel = match relative_to_repo(repo, &change.path) {
+            Some(rel) if safe_rel(&rel) => rel,
+            _ => {
+                return Err(CommitFailure::message(format!(
+                    "无法解析提交窗口中的文件路径：{}",
+                    change.path
+                )))
+            }
+        };
+        let old_rel = match change.old_path.as_deref() {
+            Some(path) => match relative_to_repo(repo, path) {
+                Some(rel) if safe_rel(&rel) => Some(rel),
+                _ => {
+                    return Err(CommitFailure::message(format!(
+                        "无法解析提交窗口中的旧文件路径：{path}"
+                    )))
+                }
+            },
+            None => None,
+        };
+        let mut paths: Vec<String> = vec![rel.clone()];
+        if let Some(old) = &old_rel {
+            if old != &rel {
+                paths.push(old.clone());
+            }
+        }
+        for path in &paths {
+            if !touched.contains(path) {
+                touched.push(path.clone());
+            }
+        }
+        if change.status == "modified" {
+            match change.diff.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                Some(diff) => {
+                    let patch = apply_patch(&rel, diff);
+                    let out = git_with(
+                        repo,
+                        &args(&["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"]),
+                        Some(env),
+                        Some(&patch),
+                    )
+                    .map_err(|e| CommitFailure::message(format!("构造提交内容失败（{rel}）：{e}")))?;
+                    if out.status != Some(0) {
+                        let detail = crate::compose_output(&out.stdout, &out.stderr);
+                        return Err(CommitFailure {
+                            error: format!(
+                                "无法按提交窗口的勾选内容构造提交（{rel}）：{}",
+                                first_line(&detail).unwrap_or_else(|| "git apply 失败".into())
+                            ),
+                            output: detail,
+                        });
+                    }
+                }
+                None => stage_paths(repo, &paths, env)?,
+            }
+        } else {
+            stage_paths(repo, &paths, env)?;
+        }
+    }
+
+    let mut commit_args = args(&["commit", "--cleanup=whitespace"]);
+    if draft.amend {
+        commit_args.push("--amend".into());
+    }
+    let send_message = !(draft.amend && draft.message.trim().is_empty());
+    if send_message {
+        commit_args.push("-F".into());
+        commit_args.push("-".into());
+    } else {
+        commit_args.push("--no-edit".into());
+    }
+    let out = git_with(repo, &commit_args, Some(env), if send_message { Some(draft.message.as_str()) } else { None })
+        .map_err(|e| CommitFailure::message(format!("执行 git commit 失败：{e}")))?;
+    if out.status != Some(0) {
+        let output = crate::compose_output(&out.stdout, &out.stderr);
+        return Err(CommitFailure { error: commit_error_message(&output), output });
+    }
+    let hash = head_commit(repo).map_err(|e| CommitFailure::message(format!("读取新提交失败：{e}")))?;
+    if !touched.is_empty() {
+        let mut reset_args = args(&["--literal-pathspecs", "reset", "-q", "HEAD", "--"]);
+        reset_args.extend(touched.iter().cloned());
+        let _ = git_with(repo, &reset_args, None, None);
+    }
+    Ok(CommitOutcome {
+        short_hash: hash.chars().take(7).collect(),
+        hash,
+        output: crate::compose_output(&out.stdout, &out.stderr),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +589,32 @@ mod tests {
     fn sorts_branches_with_master_and_main_first() {
         let sorted = sort_branches(vec!["zeta".into(), "main".into(), "alpha".into(), "master".into()]);
         assert_eq!(sorted, vec!["master", "main", "alpha", "zeta"]);
+    }
+
+    #[test]
+    fn relativizes_host_paths_and_accepts_relative_ones() {
+        assert_eq!(
+            relative_to_repo("D:/work/proj", "D:\\work\\proj\\src\\a.rs").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            relative_to_repo("d:/Work/Proj/", "D:/work/proj/src/a.rs").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(relative_to_repo("/work/proj", "src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(relative_to_repo("/work/proj", "/other/a.rs"), None);
+    }
+
+    #[test]
+    fn patch_adds_headers_only_when_the_host_diff_has_none() {
+        let hunks = "@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let patch = apply_patch("src/a.rs", hunks);
+        assert!(patch.starts_with(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@"
+        ));
+        let headered = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(apply_patch("src/a.rs", headered), headered);
+        let with_dashes = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(apply_patch("src/a.rs", with_dashes), with_dashes);
     }
 }
