@@ -1,6 +1,6 @@
-id = "dztan.gerrit-push"
+id = "tyh97.gerrit-push"
 name = "Gerrit Push"
-version = "0.2.5"
+version = "0.2.6"
 description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支提交组装成 refs/for/<目标分支>，可填写审核人（r=）、抄送人（cc=）、Topic、Hashtags 与 WIP/Ready 状态，一键推送并查看结果。
 
 【主要功能】
@@ -15,9 +15,10 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 
 使用前请在 Settings › Plugins 允许 process:git（调用本机 git 执行推送），并确保本机 git 已登录 Gerrit（SSH Key / credential helper）。
 """
-authors = ["dztan"]
+authors = ["tyh97"]
 license = "MIT"
-change-notes = """0.2.5 — 提交并推送模式下，如果当前分支没有之前未推送的提交，就不再显示「未推送的提交（与本次提交一起推送）」模块。
+change-notes = """0.2.6 — 发布者改为 tyh97：插件 ID 改为 tyh97.gerrit-push，作者改为 tyh97；功能与 0.2.5 相同。
+0.2.5 — 提交并推送模式下，如果当前分支没有之前未推送的提交，就不再显示「未推送的提交（与本次提交一起推送）」模块。
 0.2.4 — 去掉「待提交的改动」卡片底部的说明提示，给文件列表留出更多空间。
 0.2.3 — 精简提交模式下「未推送的提交」卡片，去掉两条提示文案，给提交列表留出更多空间。
 0.2.2 — 修复提交模式下「未推送的提交（与本次提交一起推送）」列表被隐藏的问题：弹窗中待提交改动与已有未推送提交现在同时显示。

@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-  Build openidea-gerrit-push into dist/dztan.gerrit-push-<version>.oiplugin.
+  Build openidea-gerrit-push into dist/tyh97.gerrit-push-<version>.oiplugin.
   When the manifest version changed since the last commit, the new version is
   committed automatically as `release: v<version>`.
 .EXAMPLE
@@ -24,6 +24,10 @@ if ($Matches[1] -ne $version) {
 }
 Write-Host "Building openidea-gerrit-push v$version ..."
 
+# 别把本机 Cargo 注册表路径（C:\Users\<用户名>\.cargo）写进 wasm
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo"
+
 cargo build --release --target wasm32-wasip2
 if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（exit $LASTEXITCODE）" }
 $wasm = Join-Path $root 'target/wasm32-wasip2/release/openidea_gerrit_push.wasm'
@@ -32,7 +36,7 @@ if (-not (Test-Path $wasm)) { throw "找不到构建产物 $wasm" }
 New-Item -ItemType Directory -Force (Join-Path $root 'dist') | Out-Null
 Copy-Item $wasm (Join-Path $root 'dist/plugin.wasm') -Force
 
-$pkg = Join-Path $root "dist/dztan.gerrit-push-$version.oiplugin"
+$pkg = Join-Path $root "dist/tyh97.gerrit-push-$version.oiplugin"
 if (Test-Path -LiteralPath $pkg) { [System.IO.File]::Delete($pkg) }
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -55,7 +59,7 @@ try {
     $archive.Dispose()
 }
 $pkgInfo = Get-Item $pkg
-Write-Host "Package: dist/dztan.gerrit-push-$version.oiplugin ($([math]::Round($pkgInfo.Length / 1KB, 1)) KB)"
+Write-Host "Package: dist/tyh97.gerrit-push-$version.oiplugin ($([math]::Round($pkgInfo.Length / 1KB, 1)) KB)"
 Write-Host "Wasm:    dist/plugin.wasm ($([math]::Round((Get-Item (Join-Path $root 'dist/plugin.wasm') | Select-Object -ExpandProperty Length) / 1KB, 1)) KB)"
 
 # Auto-commit when the version changed since HEAD (or -ForceCommit).
