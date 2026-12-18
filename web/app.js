@@ -25,6 +25,7 @@
     commitsNotice: $("commitsNotice"),
     commitList: $("commitList"),
     commitsCard: $("commitsCard"),
+    commitsTitle: $("commitsTitle"),
     pendingCard: $("pendingCard"),
     pendingSummary: $("pendingSummary"),
     pendingNotice: $("pendingNotice"),
@@ -254,6 +255,7 @@
     const pending = s.sel && s.sel.pending;
     const commitMode = !!pending;
     s.mode = commitMode ? "commit" : "push";
+    setText(el.commitsTitle, commitMode ? "未推送的提交（与本次提交一起推送）" : "提交");
     show(el.pendingCard, commitMode);
     show(el.commitsCard, !commitMode);
     if (!commitMode) return;
@@ -287,6 +289,7 @@
 
   function renderCommits() {
     const sel = s.sel || {};
+    const commitMode = s.mode === "commit";
     const commits = sel.commits || [];
     el.commitList.innerHTML = "";
     el.commitsNotice.innerHTML = "";
@@ -295,7 +298,17 @@
       el.commitsNotice.appendChild(
         noticeNode(
           "info",
-          "没有待推送的提交：当前分支相对于 " + (sel.remote || "origin") + "/" + (sel.target || "master") + " 没有领先提交。"
+          commitMode
+            ? "没有之前未推送的提交；本次提交后只推送本次新提交。"
+            : "没有待推送的提交：当前分支相对于 " + (sel.remote || "origin") + "/" + (sel.target || "master") + " 没有领先提交。"
+        )
+      );
+    }
+    if (commitMode && commits.length) {
+      el.commitsNotice.appendChild(
+        noticeNode(
+          "info",
+          "以下 " + commits.length + " 个已有提交尚未推送，会与本次提交的新提交一起推送到 Gerrit。"
         )
       );
     }
@@ -312,12 +325,17 @@
     }
     if (sel.dirtyFiles > 0) {
       el.commitsNotice.appendChild(
-        noticeNode("warn", "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。")
+        noticeNode(
+          commitMode ? "info" : "warn",
+          commitMode
+            ? "本次只提交「待提交的改动」中列出的文件 / 代码块；其余未勾选的改动不会被提交或推送。"
+            : "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。"
+        )
       );
     }
 
     const idx = includedIndex();
-    const included = includedCommits();
+    const included = commitMode ? commits.slice() : includedCommits();
     const missing = included.filter((c) => !c.hasChangeId);
 
     if (missing.length) {
@@ -330,7 +348,9 @@
       body.className = "notice-body";
       const title = document.createElement("div");
       title.className = "notice-title";
-      title.textContent = missing.length + " 个将推送的提交缺少 Change-Id，Gerrit 通常会拒绝推送。";
+      title.textContent = commitMode
+        ? missing.length + " 个已有未推送提交缺少 Change-Id，按此推送时 Gerrit 通常会拒绝。"
+        : missing.length + " 个将推送的提交缺少 Change-Id，Gerrit 通常会拒绝推送。";
       body.appendChild(title);
       if (sel.hookHint) {
         const sub = document.createElement("div");
@@ -366,7 +386,9 @@
     }
 
     if (commits.length) {
-      let summary = "将推送 " + included.length + " / " + commits.length + " 个提交";
+      let summary = commitMode
+        ? "已有 " + commits.length + " 个未推送提交"
+        : "将推送 " + included.length + " / " + commits.length + " 个提交";
       if (missing.length) summary += " · " + missing.length + " 个缺少 Change-Id";
       setText(el.commitSummary, summary);
     } else {
@@ -375,7 +397,7 @@
 
     commits.forEach((commit, i) => {
       const row = document.createElement("label");
-      const isIncluded = idx >= 0 && i >= idx;
+      const isIncluded = commitMode || (idx >= 0 && i >= idx);
       row.className = "commit " + (isIncluded ? "included" : "excluded");
       row.title = commit.hash;
 
@@ -384,6 +406,7 @@
       radio.name = "push-tip";
       radio.value = commit.hash;
       radio.checked = commit.hash === s.tip;
+      radio.disabled = commitMode;
       radio.addEventListener("change", () => {
         if (!radio.checked) return;
         s.tip = commit.hash;
@@ -407,7 +430,7 @@
 
       const badges = document.createElement("div");
       badges.className = "commit-badges";
-      if (i === idx) {
+      if (i === idx && !commitMode) {
         const tipBadge = document.createElement("span");
         tipBadge.className = "badge tip";
         tipBadge.textContent = "推送至此";
@@ -477,6 +500,8 @@
         if (!pending.amend) disabled = true;
       }
       if (pending && !(pending.changes || []).length && !pending.amend) disabled = true;
+      const previous = s.sel.commits || [];
+      if (previous.some((c) => !c.hasChangeId) && !s.allowMissing) disabled = true;
     } else {
       const inc = includedCommits();
       if (!inc.length) disabled = true;
@@ -499,13 +524,19 @@
     } else if (!el.targetInput.value.trim()) {
       setStatus("请填写目标分支", "error");
     } else if (commitMode) {
-      if (s.previewPending) {
+      const previous = s.sel.commits || [];
+      const missing = previous.filter((c) => !c.hasChangeId);
+      const count = pending ? pending.fileCount || 0 : 0;
+      const together = previous.length ? "，并连同 " + previous.length + " 个已有未推送提交" : "";
+      if (missing.length && !s.allowMissing) {
+        setStatus("请先勾选确认已有未推送提交缺少 Change-Id", "error");
+      } else if (s.previewPending) {
         setStatus(
-          "将先提交 " + (pending.fileCount || 0) + " 个文件，再推送到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value),
+          "将先提交 " + count + " 个文件" + together + " 一起推送到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value),
           ""
         );
       } else if (s.preview.destination) {
-        setStatus("将先提交 " + (pending.fileCount || 0) + " 个文件，再推送到 " + s.sel.remote + " · " + s.preview.destination, "");
+        setStatus("将先提交 " + count + " 个文件" + together + " 一起推送到 " + s.sel.remote + " · " + s.preview.destination, "");
       } else {
         setStatus("", "");
       }

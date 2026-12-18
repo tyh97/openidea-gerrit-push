@@ -82,12 +82,12 @@
           <div id="pendingNotice"></div>
           <div class="pending-message" id="pendingMessage"></div>
           <div id="pendingFiles" class="pending-files"></div>
-          <div class="hint small">点击「提交并推送 Gerrit」会先按提交窗口的勾选与提交信息执行提交（运行 Git 钩子，生成 Change-Id），成功后立即推送到 Gerrit 评审。</div>
+          <div class="hint small">点击「提交并推送 Gerrit」会先按提交窗口的勾选与提交信息执行提交（运行 Git 钩子，生成 Change-Id），成功后立即推送到 Gerrit 评审；已有但尚未推送的提交会一并推送（见右下方列表）。</div>
         </section>
 
         <section class="card grow" id="commitsCard">
           <div class="card-head">
-            <h3>提交</h3>
+            <h3 id="commitsTitle">提交</h3>
             <span class="counter" id="commitSummary"></span>
           </div>
           <div id="commitsNotice"></div>
