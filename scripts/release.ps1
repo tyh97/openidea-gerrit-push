@@ -2,13 +2,12 @@
 <#
 .SYNOPSIS
   Build openidea-gerrit-push into dist/tyh97.gerrit-push-<version>.oiplugin.
-  When the manifest version changed since the last commit, the new version is
-  committed automatically as `release: v<version>`.
+  Only builds and packages. It never changes the version and never commits:
+  bump the version in plugin.toml + Cargo.toml and run git yourself when you
+  want to release.
 .EXAMPLE
   pwsh scripts/release.ps1
-  pwsh scripts/release.ps1 -ForceCommit
 #>
-param([switch]$ForceCommit)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -69,25 +68,7 @@ $pkgInfo = Get-Item $pkg
 Write-Host "Package: dist/tyh97.gerrit-push-$version.oiplugin ($([math]::Round($pkgInfo.Length / 1KB, 1)) KB)"
 Write-Host "Wasm:    dist/plugin.wasm ($([math]::Round((Get-Item (Join-Path $root 'dist/plugin.wasm') | Select-Object -ExpandProperty Length) / 1KB, 1)) KB)"
 
-# Auto-commit when the version changed since HEAD (or -ForceCommit).
-$headVersion = $null
-git rev-parse --verify HEAD *> $null
-if ($LASTEXITCODE -eq 0) {
-    $previous = (git show HEAD:plugin.toml 2>$null) -join "`n"
-    if ($previous -match '(?m)^version\s*=\s*"([^"]+)"') { $headVersion = $Matches[1] }
-}
-$versionChanged = ($null -eq $headVersion) -or ($headVersion -ne $version)
-$changes = @(git status --porcelain)
-if ($changes.Count -gt 0) {
-    if ($versionChanged -or $ForceCommit) {
-        git add -A
-        if ($LASTEXITCODE -ne 0) { throw 'git add 失败' }
-        git commit -m "release: v$version"
-        if ($LASTEXITCODE -ne 0) { throw 'git commit 失败' }
-        Write-Host "Auto-committed: release: v$version"
-    } else {
-        Write-Host "版本未变化（仍为 $version），改动未自动提交；需要时加 -ForceCommit。"
-    }
-} else {
-    Write-Host "工作区干净，无需提交（v$version）。"
-}
+Write-Host ""
+Write-Host "打包完成（v$version）。本脚本不改版本号、不自动提交；发布节奏自行掌握："
+Write-Host "  · 升版本：同步修改 plugin.toml 与 Cargo.toml 的 version 后重跑本脚本；"
+Write-Host "  · 提交：需要时自行 git add / git commit。"

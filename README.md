@@ -148,7 +148,7 @@ openidea-gerrit-push/
 ├─ src/lib.rs                  插件入口、对话框消息协议、状态构建、推送与结果处理
 ├─ src/gerrit.rs               refs/for 组装、参数校验、转义（纯逻辑 + 单测）
 ├─ src/git.rs                  git 调用、临时索引提交、输出解析（纯逻辑 + 单测）
-├─ scripts/release.ps1         构建 wasm → 打包 .oiplugin → 版本变化时自动 git 提交
+├─ scripts/release.ps1         构建 wasm → 打包 .oiplugin（不改版本号、不自动提交）
 ├─ web/index.html              推送窗口页面
 ├─ web/app.js                  窗口交互（无构建工具、无外部依赖）
 ├─ web/styles.css              跟随 IDE 主题的样式
@@ -168,7 +168,7 @@ pwsh scripts/release.ps1
 ```
 
 - 本目录是一个独立的 Git 仓库（`git init` 于 `openidea-gerrit-push/`，与上层 `openIdea-plugins` 仓库相互独立）。
-- 更新版本时同步修改 `plugin.toml` 与 `Cargo.toml` 的 `version`（脚本会校验两者一致），再运行 `pwsh scripts/release.ps1`；脚本发现版本相对上一次提交发生变化时，会自动 `git add -A` 并提交为 `release: v<version>`。版本没变时不会自动提交（可用 `-ForceCommit` 强制提交）。
+- 脚本只负责构建与打包：校验 `plugin.toml` 与 `Cargo.toml` 的 `version` 一致后构建 wasm、生成 `dist/tyh97.gerrit-push-<version>.oiplugin`，**不会修改版本号、也不会自动 git 提交**。升版本与发布提交由你手动掌握：同步改两处 `version` → 重跑 `pwsh scripts/release.ps1` → 需要时自行 `git add` / `git commit`。
 
 仓库里 vendored 的 SDK 来自 `l0ng-ai/openidea` 标签 `v0.1.61`（`sdk/rust/openidea-plugin` 与 `wit/`），离线即可构建；升级时替换 `vendor/openidea-plugin` 并同步调整 `plugin.toml` 的 `engines.openidea`。
 
