@@ -257,7 +257,8 @@
     s.mode = commitMode ? "commit" : "push";
     setText(el.commitsTitle, commitMode ? "未推送的提交（与本次提交一起推送）" : "提交");
     show(el.pendingCard, commitMode);
-    show(el.commitsCard, true);
+    const hasCommits = ((s.sel && s.sel.commits) || []).length > 0;
+    show(el.commitsCard, !commitMode || hasCommits);
     if (!commitMode) return;
     el.pendingNotice.innerHTML = "";
     if (pending.warning) el.pendingNotice.appendChild(noticeNode("warn", pending.warning));
