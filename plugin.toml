@@ -1,6 +1,6 @@
 id = "tyh97.gerrit-push"
 name = "Gerrit Push"
-version = "0.2.6"
+version = "0.2.7"
 description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支提交组装成 refs/for/<目标分支>，可填写审核人（r=）、抄送人（cc=）、Topic、Hashtags 与 WIP/Ready 状态，一键推送并查看结果。
 
 【主要功能】
@@ -17,7 +17,8 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 """
 authors = ["tyh97"]
 license = "MIT"
-change-notes = """0.2.6 — 发布者改为 tyh97：插件 ID 改为 tyh97.gerrit-push，作者改为 tyh97；功能与 0.2.5 相同。
+change-notes = """0.2.7 — 内置 Rust SDK 升级到 OpenIDEA v0.1.61（插件 API 1.24）；功能不变。
+0.2.6 — 发布者改为 tyh97：插件 ID 改为 tyh97.gerrit-push，作者改为 tyh97；功能与 0.2.5 相同。
 0.2.5 — 提交并推送模式下，如果当前分支没有之前未推送的提交，就不再显示「未推送的提交（与本次提交一起推送）」模块。
 0.2.4 — 去掉「待提交的改动」卡片底部的说明提示，给文件列表留出更多空间。
 0.2.3 — 精简提交模式下「未推送的提交」卡片，去掉两条提示文案，给提交列表留出更多空间。
@@ -29,7 +30,7 @@ change-notes = """0.2.6 — 发布者改为 tyh97：插件 ID 改为 tyh97.gerri
 0.1.0 — 首个版本：refs/for 自动组装（reviewers/cc/topic/hashtags/wip）、提交列表与 Change-Id 检查、推送结果与链接提取。"""
 categories = ["vcs", "tools"]
 icon = "icon.svg"
-engines.openidea = "^1.23"
+engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 
 [capabilities]
