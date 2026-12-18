@@ -53,6 +53,9 @@ struct State {
     branches: Vec<String>,
     base_found: bool,
     commits: Vec<CommitInfo>,
+    /// Commits ahead of `<remote>/<target>`; `commits` may hold only the newest ones.
+    ahead_count: u32,
+    commits_truncated: bool,
     dirty_files: usize,
     missing_change_ids: Vec<String>,
     hook_hint: String,
@@ -137,6 +140,10 @@ struct GerritPush {
     prefs: Option<Prefs>,
     /// The Commit window draft captured when `commit-and-push` was invoked.
     pending: Option<CommitDraft>,
+    /// HEAD of the draft's repository when that draft was captured: the host only
+    /// exposes the draft inside the commit window, so this is what the later
+    /// `commit-push` message from the dialog can still compare against.
+    pending_head: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -148,11 +155,28 @@ fn normalize_root(path: &str) -> String {
 }
 
 fn root_key(path: &str) -> String {
-    normalize_root(path).to_lowercase()
+    let key = normalize_root(path);
+    // Case-insensitive only for Windows-shaped paths. Decided from the path, not
+    // the compile target: the plugin runs as WASM on every host OS.
+    if git::windows_style_path(path) {
+        key.to_lowercase()
+    } else {
+        key
+    }
 }
 
 fn same_root(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && !b.trim().is_empty() && root_key(a) == root_key(b)
+}
+
+/// True when a draft the host reported belongs to `repo` (`true` for an
+/// amend-only draft, whose `changes` are empty and so name no repository).
+fn draft_in_repo(draft: &CommitDraft, repo: &str) -> bool {
+    draft.changes.is_empty()
+        || draft.changes.iter().any(|change| {
+            let root = normalize_root(&change.repository);
+            !root.is_empty() && same_root(&root, repo)
+        })
 }
 
 fn post(payload: serde_json::Value) {
@@ -317,6 +341,13 @@ impl GerritPush {
         state.base_found = base.is_some();
         let limit = if state.base_found { 100 } else { 30 };
         state.commits = git::log_commits(&repo, base.as_deref(), limit).unwrap_or_default();
+        if state.base_found {
+            state.ahead_count =
+                git::ahead_count(&repo, base.as_deref()).unwrap_or(state.commits.len() as u32);
+            state.commits_truncated = state.ahead_count as usize > state.commits.len();
+        } else {
+            state.ahead_count = state.commits.len() as u32;
+        }
         state.missing_change_ids =
             state.commits.iter().filter(|c| !c.has_change_id).map(|c| c.hash.clone()).collect();
         state.dirty_files = git::changed_files(&repo);
@@ -389,6 +420,17 @@ impl GerritPush {
                     post(v);
                 }
             }
+            "copy" => {
+                // The page cannot reach the system clipboard from its sandboxed
+                // frame, so it asks the plugin, which holds the `clipboard` grant.
+                let id = value.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = match host::copy_to_clipboard(text) {
+                    Ok(()) => serde_json::json!({ "op": "copied", "id": id, "ok": true }),
+                    Err(e) => serde_json::json!({ "op": "copied", "id": id, "ok": false, "error": e.to_string() }),
+                };
+                post(resp);
+            }
             _ => {}
         }
     }
@@ -432,6 +474,19 @@ impl GerritPush {
         let remotes = git::remotes(&repo).unwrap_or_default();
         if !remotes.iter().any(|r| r.name == remote) {
             return failed_result(req.id, format!("远端 `{remote}` 不存在"), String::new(), None, None, started);
+        }
+        if let Some(tip_hash) = tip.as_deref() {
+            // Defence in depth: only a commit on HEAD's history may be pushed.
+            if git::is_ancestor(&repo, tip_hash, "HEAD") == Some(false) {
+                return failed_result(
+                    req.id,
+                    "所选提交不在当前分支的历史中，已拒绝推送。请刷新后重新选择。".into(),
+                    String::new(),
+                    None,
+                    None,
+                    started,
+                );
+            }
         }
         let source = tip.clone().unwrap_or_else(|| "HEAD".to_string());
         let spec = gerrit::refspec(&source, &built.destination);
@@ -532,9 +587,32 @@ impl GerritPush {
         let Some(draft) = self.pending.clone() else {
             return fail("当前没有待提交的改动：请关闭本窗口，从提交窗口消息上方的「提交并推送 Gerrit…」按钮重新打开。".into());
         };
-        if let Ok(Some(current)) = host::pending_commit() {
-            if current.revision != draft.revision || current.message != draft.message || current.amend != draft.amend {
-                return fail("提交窗口中的改动或提交信息已发生变化，请关闭本窗口后重新执行「提交并推送 Gerrit…」。".into());
+        // The host answers `pending-commit` only for a message of the window that
+        // holds the commit (commit.wit): a message from this dialog may get
+        // `none`/`invalid`. Compare the draft it does return, and otherwise make
+        // sure the repository HEAD has not moved since the draft was captured.
+        match host::pending_commit() {
+            Ok(Some(current)) if draft_in_repo(&current, &repo) => {
+                if current.revision != draft.revision
+                    || current.message != draft.message
+                    || current.amend != draft.amend
+                {
+                    return fail(
+                        "提交窗口中的改动或提交信息已发生变化，请关闭本窗口后重新执行「提交并推送 Gerrit…」。".into(),
+                    );
+                }
+            }
+            _ => {
+                if let Some(expected) = self.pending_head.clone() {
+                    if let Ok(head) = git::head_commit(&repo) {
+                        if !head.eq_ignore_ascii_case(&expected) {
+                            return fail(
+                                "仓库在这个窗口打开后出现了新的提交，提交窗口中的改动可能已经过期；请关闭本窗口后重新执行「提交并推送 Gerrit…」。"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
             }
         }
         let mut change_repos: Vec<String> = Vec::new();
@@ -563,12 +641,21 @@ impl GerritPush {
         let source = "HEAD";
         let spec = gerrit::refspec(source, &built.destination);
         let command = gerrit::command_preview(&remote, source, &built.destination);
-        let task = host::begin_task("Commit & Push to Gerrit", false);
-        task.report(0, Some(3), Some("正在提交…"));
-        let outcome = match git::commit_draft(&repo, &draft) {
+        let task = host::begin_task("Commit & Push to Gerrit", true);
+        // One unit per staged file, plus the commit and the push, so the progress
+        // bar never reads e.g. "5/3" on a many-file commit.
+        let units = draft.changes.len() as u32 + 2;
+        task.report(0, Some(units), Some("正在提交…"));
+        // `report` renews the host's 60 s budget (events.wit); the hook keeps a
+        // commit of many files, or a slow Git hook, from being cut off midway.
+        let mut progress = |done: u32, message: &str| -> bool {
+            task.report(done, Some(units), Some(message));
+            !task.is_cancelled()
+        };
+        let outcome = match git::commit_draft(&repo, &draft, &mut progress) {
             Ok(outcome) => outcome,
             Err(failure) => {
-                task.report(1, Some(3), Some("提交失败"));
+                task.report(0, Some(units), Some("提交失败"));
                 drop(task);
                 return PushResult {
                     op: "push-result",
@@ -590,14 +677,21 @@ impl GerritPush {
         };
         // The commit exists now: this dialog is no longer a commit-and-push one.
         self.pending = None;
-        task.report(1, Some(3), Some("提交完成，正在推送到 Gerrit…"));
+        self.pending_head = None;
+        task.report(draft.changes.len() as u32 + 1, Some(units), Some("提交完成，正在推送到 Gerrit…"));
         let pushed = git::push(&repo, &remote, &spec);
-        task.report(3, Some(3), Some("完成"));
+        task.report(units, Some(units), Some("完成"));
         drop(task);
         self.save_prefs_from_form(form);
 
         let short = outcome.short_hash.clone();
         let mut combined = outcome.output.trim().to_string();
+        if let Some(warning) = outcome.warning.clone() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(&warning);
+        }
         match pushed {
             Ok(out) => {
                 let ok = out.status == Some(0);
@@ -780,6 +874,17 @@ fn choose_target(override_target: &str, current_branch: &str) -> String {
 }
 
 /// Suggests how to install the Gerrit `commit-msg` hook that adds Change-Id.
+///
+/// The URL comes from the repository's own `git config`, and the hint is only a
+/// copyable command for the user's shell: anything that would need quoting makes
+/// it empty rather than offer a command that breaks or misleads.
+fn shell_safe(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | '%' | '+' | '~'))
+}
+
 pub fn hook_hint(url: &str) -> String {
     let url = url.trim();
     if url.is_empty() {
@@ -799,11 +904,17 @@ pub fn hook_hint(url: &str) -> String {
             Some(u) if !u.is_empty() => format!("{u}@{host}"),
             _ => host.to_string(),
         };
+        if !shell_safe(&destination) || !shell_safe(port) {
+            return String::new();
+        }
         return format!("scp -p -P {port} {destination}:hooks/commit-msg .git/hooks/");
     }
     for (scheme, rest) in [("https", "https://"), ("http", "http://")] {
         if let Some(after) = url.strip_prefix(rest) {
             let host = after.split('/').next().unwrap_or(after);
+            if !shell_safe(host) {
+                return String::new();
+            }
             return format!("curl -Lo .git/hooks/commit-msg {scheme}://{host}/tools/hooks/commit-msg");
         }
     }
@@ -811,6 +922,9 @@ pub fn hook_hint(url: &str) -> String {
     if let Some((left, _path)) = url.split_once(':') {
         if left.contains('@') && !left.contains('/') {
             if let Some((user, host)) = left.rsplit_once('@') {
+                if !shell_safe(user) || !shell_safe(host) {
+                    return String::new();
+                }
                 return format!("scp -p -P 29418 {user}@{host}:hooks/commit-msg .git/hooks/");
             }
         }
@@ -907,6 +1021,7 @@ impl Plugin for GerritPush {
                     return Err(Error::Failed("请先打开一个项目".into()));
                 }
                 self.pending = None;
+                self.pending_head = None;
                 host::reveal_view(VIEW)?;
                 // When the dialog was already open, reveal does nothing; ask it to
                 // reload the repository state so the window reflects the current branch.
@@ -954,6 +1069,28 @@ impl Plugin for GerritPush {
                         roots.join("、")
                     )));
                 }
+                // An amend-only draft names no repository; fall back to the single
+                // repository the project maps (a sub-directory repo counts), then to
+                // the project's own top level, so the HEAD guard still has a baseline.
+                let draft_repo = if let Some(first) = roots.first() {
+                    first.clone()
+                } else {
+                    let project_root = ctx.project().and_then(|p| p.root().ok()).unwrap_or_default();
+                    let repos = ctx
+                        .project()
+                        .map(|p| discover_repos(&p, &project_root))
+                        .unwrap_or_default();
+                    if repos.len() == 1 {
+                        repos[0].clone()
+                    } else {
+                        git::toplevel(&project_root).unwrap_or(project_root)
+                    }
+                };
+                self.pending_head = if draft_repo.is_empty() {
+                    None
+                } else {
+                    git::head_commit(&draft_repo).ok()
+                };
                 self.pending = Some(draft);
                 host::reveal_view(VIEW)?;
                 let _ = host::post_view_message(VIEW, "{\"op\":\"reload\"}");
@@ -992,6 +1129,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn root_matching_follows_path_shape_not_build_target() {
+        // Windows-shaped roots match case-insensitively on any host running the test.
+        assert!(same_root("D:/Work/Proj", "d:/work/proj"));
+        assert!(same_root("D:\\Work\\Proj\\", "d:/work/proj"));
+        // POSIX-shaped roots are case-sensitive.
+        assert!(!same_root("/work/Proj", "/work/proj"));
+        assert!(same_root("/work/proj", "/work/proj/"));
+        assert!(!same_root("", "/work/proj"));
+    }
+
+    #[test]
     fn extracts_change_links_from_push_output() {
         let text = "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\nremote:   https://gerrit.example.com/c/team/proj/+/12346 (fix)\n";
         assert_eq!(
@@ -1027,6 +1175,9 @@ mod tests {
             "scp -p -P 29418 user@gerrit.example.com:hooks/commit-msg .git/hooks/"
         );
         assert_eq!(hook_hint("/local/path/repo.git"), "");
+        // A URL with shell metacharacters must not produce a command that breaks.
+        assert_eq!(hook_hint("ssh://user name@gerrit.example.com:29418/team/proj.git"), "");
+        assert_eq!(hook_hint("https://gerrit example.com/team/proj"), "");
     }
 
     #[test]
@@ -1213,7 +1364,7 @@ mod tests {
             amend: false,
             changes: vec![sample_change()],
         };
-        let plugin = GerritPush { prefs: None, pending: Some(draft) };
+        let plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None };
         let view = plugin.pending_view("/work/proj").expect("pending view");
         assert_eq!(view.subject, "feat: one-step push");
         assert_eq!(view.file_count, 1);
@@ -1274,7 +1425,7 @@ mod tests {
             changes: vec![sample_change()],
         };
         host.set_commit_draft(Some(draft.clone()));
-        let mut plugin = GerritPush { prefs: None, pending: Some(draft) };
+        let mut plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None };
         let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
         let result = plugin.commit_push_response(&PushReq { id: 11, form }, &host.invocation());
 
@@ -1288,13 +1439,22 @@ mod tests {
 
         let runs = host.process_runs();
         let apply = runs.iter().find(|r| r.args.iter().any(|a| a == "apply")).expect("git apply ran");
-        assert!(apply.env.iter().any(|(k, v)| k == "GIT_INDEX_FILE" && v.ends_with("openidea-gerrit-push-index")));
+        assert!(apply
+            .env
+            .iter()
+            .any(|(k, v)| k == "GIT_INDEX_FILE" && v.contains("openidea-gerrit-push-")));
         let commit = runs.iter().find(|r| r.args.iter().any(|a| a == "commit")).expect("git commit ran");
         assert!(commit.env.iter().any(|(k, _)| k == "GIT_INDEX_FILE"));
         assert!(commit.args.contains(&"--cleanup=whitespace".to_string()));
         assert!(commit.args.contains(&"-F".to_string()));
         let push = runs.iter().find(|r| r.args.iter().any(|a| a == "push")).expect("git push ran");
         assert!(push.args.iter().any(|a| a == "HEAD:refs/for/master"));
+        // The hook reports per-file progress, which is what renews the host budget.
+        let task = host.tasks().into_iter().find(|t| t.title == "Commit & Push to Gerrit").expect("task");
+        assert!(task
+            .reports
+            .iter()
+            .any(|(_, _, message)| message.as_deref().is_some_and(|m| m.contains("构造提交内容"))));
     }
 
     #[test]
@@ -1325,12 +1485,69 @@ mod tests {
         };
         let edited = CommitDraft { revision: 2, ..draft.clone() };
         host.set_commit_draft(Some(edited));
-        let mut plugin = GerritPush { prefs: None, pending: Some(draft) };
+        let mut plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None };
         let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
         let result = plugin.commit_push_response(&PushReq { id: 12, form }, &host.invocation());
         assert!(!result.ok);
         assert!(!result.committed);
         assert!(result.error.unwrap_or_default().contains("已发生变化"));
         assert!(plugin.pending.is_some());
+    }
+
+    #[test]
+    fn commit_push_checks_the_repository_when_the_host_hides_the_draft() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(0, "origin\thttps://gerrit.example.com/team/proj.git (fetch)\norigin\thttps://gerrit.example.com/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(0, "3333333333333333333333333333333333333333\n", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        let draft = CommitDraft {
+            revision: 4,
+            message: "feat: test".into(),
+            amend: false,
+            changes: vec![sample_change()],
+        };
+        // The host answers pending-commit only inside the commit window.
+        host.set_commit_draft(None);
+        let mut plugin = GerritPush {
+            prefs: None,
+            pending: Some(draft),
+            pending_head: Some("1111111111111111111111111111111111111111".into()),
+        };
+        let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
+        let result = plugin.commit_push_response(&PushReq { id: 13, form }, &host.invocation());
+        assert!(!result.ok);
+        assert!(!result.committed);
+        assert!(result.error.unwrap_or_default().contains("新的提交"));
+        assert!(plugin.pending.is_some());
+    }
+
+    #[test]
+    fn copy_requests_use_the_host_clipboard() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["clipboard", "project.read", "storage"]);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(r#"{"op":"copy","id":7,"text":"refs/for/master"}"#, &host.invocation());
+        assert_eq!(host.clipboard().as_deref(), Some("refs/for/master"));
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        assert!(messages
+            .iter()
+            .any(|m| m.contains("\"op\":\"copied\"") && m.contains("\"id\":7") && m.contains("\"ok\":true")));
     }
 }

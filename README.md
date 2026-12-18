@@ -32,7 +32,7 @@
 `dist/plugin.wasm` 已随仓库构建好，可直接安装：
 
 1. 打开 **Settings › Plugins**。
-2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/tyh97.gerrit-push-0.2.6.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
+2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/tyh97.gerrit-push-0.2.8.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
 3. 在权限弹窗中允许：`project.read`、`vcs.read`、`process:git`、`storage`，以及可选的 `clipboard`（复制按钮使用）。
 4. 若通过 `openidea-plugin link` 链接开发，则把本文件夹加入 `links.json` 后在 **Settings › Plugins** 中 **Review Permissions…** 允许即可。
 
@@ -121,7 +121,7 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 | `vcs.read` | 通过 IDE 的 VCS 映射发现项目内 / 外层的 Git 仓库根目录（失败时回退到 `git rev-parse --show-toplevel`） |
 | `process:git`（高风险） | 调用本机 `git` 读取远端 / 分支 / 提交并执行 `git push` |
 | `storage` | 记住表单偏好 |
-| `clipboard`（可选） | 页面“复制”按钮写入系统剪贴板；未授权时回退到 `document.execCommand('copy')` |
+| `clipboard`（可选） | 页面「复制」按钮经插件调用宿主剪贴板 API 写入系统剪贴板；未授权或拒绝时提示手动选择文本复制（沙箱页面内不做兜底写入） |
 
 插件不会访问网络、不会读写项目文件；所有 Git 操作都由本机 `git` 完成，凭据沿用系统 git 配置。
 
@@ -132,6 +132,9 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 - **无法替换 / 内嵌原生「提交并推送…」**：OpenIDEA 插件 API 没有提交按钮行的贡献点，也不能覆盖原生动作或把 Gerrit 目标塞进原生「提交并推送…」对话框；本插件通过官方 `commit.message` 入口在提交窗口消息上方提供图标按钮，并自带弹窗完成提交 + 推送。
 - **目标分支建议列表来自本地 remote-tracking refs**（如 `refs/remotes/origin/*`）；远端新分支未 `git fetch` 时可直接手动输入分支名。
 - **单次推送约 60 秒上限**：插件在宿主 `task` 内执行 `git push`（宿主对带 task 的调用给 60 秒预算）；特别大的仓库或很慢的网络可能超时。
+- **提交期间按文件续期**：一步提交时插件在临时索引里逐个文件构造改动块，并每次 `report` 一次进度来续期宿主的 60 秒预算；用户取消时会在 `git commit` 之前停止，不会留下半个提交。
+- **提交窗口内容变化的二次校验有限**：宿主只在提交窗口自身的命令 / 事件里返回 `pending-commit`；本插件的提交请求来自推送对话框，拿不到草稿时就改为校验「仓库 HEAD 是否在窗口打开后发生变化」并据此拒绝提交。弹窗是模态的，正常情况下用户改不了提交窗口；但外部进程若只改工作区、不产生新提交，这类改动不会被拦截。
+- **部分勾选如何落到提交里**：修改 / 重命名 / 复制 / 类型变更按宿主给出的改动块构造补丁，重命名与复制在没有文件头时会先把 HEAD 里的旧内容写进临时索引再应用改动块；若宿主给出的改动无法与 HEAD 对齐（例如旧路径不在 HEAD 中），会明确报错并提示改用原生提交，而不是把整个文件悄悄提交。新增 / 删除文件始终按整文件提交。
 - **不提供 Review 功能**：查看 Change、打分、评论等请到 Gerrit 网页；结果页会列出推送输出中的 Change 链接，可复制后打开。
 - 窗口是模态对话框，不能同时开多个；重新执行命令会让已打开的窗口刷新仓库状态。
 - 项目根目录不是 Git 仓库时，依赖 IDE 的 VCS 仓库映射（`vcs.read`）找到子目录仓库；若 IDE 未识别，请在项目根目录执行一次 `git` 操作或直接用包含 `.git` 的目录作为项目打开。
@@ -185,6 +188,8 @@ pwsh scripts/release.ps1
 | 页面 → 插件 | `push` | 执行 `git push` |
 | 插件 → 页面 | `push-result` | `ok`、`summary`、`error`、`output`、`links`、`exitCode`、`durationMs` 等 |
 | 页面 → 插件 | `commit-push` | 一步提交并推送：按提交窗口 draft 执行 `git commit`，再 `git push` 到 Gerrit（`state.pending` 存在时可用） |
+| 页面 → 插件 | `copy` | 把文本写入系统剪贴板（由插件调用宿主 `clipboard` 能力） |
+| 插件 → 页面 | `copied` | 复制结果（`ok` / `error`），页面据此提示成功或“请允许 clipboard 权限” |
 | 插件 → 页面 | `push-result`（提交模式） | 额外包含 `committed`、`commitHash`；提交成功但推送失败时 `committed: true, ok: false` |
 | 插件 → 页面 | `reload` | 再次执行打开命令且窗口已打开时，通知页面刷新状态 |
 

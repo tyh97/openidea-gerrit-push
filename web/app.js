@@ -65,7 +65,7 @@
     previewPending: false,
     previewId: 0,
     refreshSeq: 0,
-    lastStateId: 0,
+    activeRefreshId: -1,
     pushing: false,
     pushId: 0,
     result: null,
@@ -159,36 +159,35 @@
     toastTimer = setTimeout(() => el.toast.classList.remove("show"), 1700);
   }
 
-  async function copyText(text) {
+  let copySeq = 0;
+  const copyWaiters = new Map();
+
+  function copyText(text) {
     const value = text == null ? "" : String(text);
     if (!value || value === "—") {
       toast("没有可复制的内容");
       return;
     }
-    let ok = false;
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(value);
-        ok = true;
-      }
-    } catch (err) {
-      ok = false;
-    }
-    if (!ok) {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = value;
-        ta.setAttribute("readonly", "");
-        ta.className = "copy-helper";
-        document.body.appendChild(ta);
-        ta.select();
-        ok = document.execCommand("copy");
-        document.body.removeChild(ta);
-      } catch (err) {
-        ok = false;
-      }
-    }
-    toast(ok ? "已复制到剪贴板" : "复制失败，请手动选择文本复制");
+    // The page runs in a sandboxed frame the system clipboard rejects, so the
+    // plugin performs the copy through the host's clipboard API.
+    const id = ++copySeq;
+    const timer = setTimeout(() => {
+      if (copyWaiters.delete(id)) toast("复制超时，请手动选择文本复制");
+    }, 2000);
+    copyWaiters.set(id, timer);
+    send({ op: "copy", id: id, text: value });
+  }
+
+  function onCopied(msg) {
+    const timer = copyWaiters.get(msg.id);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    copyWaiters.delete(msg.id);
+    toast(
+      msg.ok
+        ? "已复制到剪贴板"
+        : "复制失败：请在 Settings › Plugins 中允许 clipboard 权限，或手动选择文本复制"
+    );
   }
 
   // ---------------------------------------------------------------- rendering
@@ -224,6 +223,17 @@
     const idx = includedIndex();
     if (idx < 0) return [];
     return commits.slice(idx);
+  }
+
+  // Commits a push would carry. When the list is truncated the hidden older
+  // commits are pushed too, so the count is aheadCount minus the selected tip's
+  // position — not just the visible suffix (selecting the 11th of 150 pushes 140).
+  function includedCount() {
+    const commits = (s.sel && s.sel.commits) || [];
+    const total = (s.sel && s.sel.aheadCount) || commits.length;
+    const truncated = !!(s.sel && s.sel.commitsTruncated);
+    if (!truncated) return includedCommits().length;
+    return total - Math.max(includedIndex(), 0);
   }
 
   function noticeNode(kind, text) {
@@ -313,6 +323,23 @@
         )
       );
     }
+    if (sel.commitsTruncated && commits.length) {
+      el.commitsNotice.appendChild(
+        noticeNode(
+          "warn",
+          "当前分支相对 " +
+            sel.remote +
+            "/" +
+            sel.target +
+            " 领先 " +
+            sel.aheadCount +
+            " 个提交，列表只显示最新的 " +
+            commits.length +
+            " 个；推送时会连同更早的提交一起推送" +
+            (commitMode ? "，列表之外更早的提交无法在这里检查 Change-Id。" : "。")
+        )
+      );
+    }
     if (sel.branch === "HEAD") {
       el.commitsNotice.appendChild(noticeNode("warn", "当前处于分离头指针（detached HEAD）状态，将按所选提交的 SHA 推送。"));
     }
@@ -374,9 +401,14 @@
     }
 
     if (commits.length) {
+      const aheadTotal = sel.aheadCount || commits.length;
       let summary = commitMode
-        ? "已有 " + commits.length + " 个未推送提交"
-        : "将推送 " + included.length + " / " + commits.length + " 个提交";
+        ? "已有 " + aheadTotal + " 个未推送提交"
+        : "将推送 " +
+          (sel.commitsTruncated ? includedCount() : included.length) +
+          " / " +
+          (sel.commitsTruncated ? aheadTotal : commits.length) +
+          " 个提交";
       if (missing.length) summary += " · " + missing.length + " 个缺少 Change-Id";
       setText(el.commitSummary, summary);
     } else {
@@ -536,9 +568,9 @@
       if (missing.length && !s.allowMissing) {
         setStatus("请先勾选确认缺少 Change-Id 的提交", "error");
       } else if (s.previewPending) {
-        setStatus("将推送 " + inc.length + " 个提交到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value), "");
+        setStatus("将推送 " + includedCount() + " 个提交到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value), "");
       } else if (s.preview.destination) {
-        setStatus("将推送 " + inc.length + " 个提交到 " + s.sel.remote + " · " + s.preview.destination, "");
+        setStatus("将推送 " + includedCount() + " 个提交到 " + s.sel.remote + " · " + s.preview.destination, "");
       } else {
         setStatus("", "");
       }
@@ -607,7 +639,8 @@
     s.pushing = false;
     s.result = null;
     s.lastResultCommitted = false;
-    s.lastStateId = 0;
+    // Invalidate any refresh still in flight so its state cannot replace init.
+    s.activeRefreshId = -1;
     document.body.classList.remove("result-mode");
     show(el.resultView, false);
     show(el.formView, true);
@@ -626,9 +659,9 @@
 
   function onState(msg) {
     const st = msg.state || {};
-    if (msg.reason === "refresh" && typeof msg.id === "number") {
-      if (msg.id < s.lastStateId) return;
-      s.lastStateId = msg.id;
+    if (msg.reason === "refresh") {
+      if (typeof msg.id !== "number" || msg.id !== s.activeRefreshId) return;
+      s.activeRefreshId = -1;
     }
     s.loading = false;
     s.sel = st;
@@ -731,6 +764,7 @@
       el.btnClose.textContent = "取消";
     }
     const id = ++s.refreshSeq;
+    s.activeRefreshId = id;
     s.loading = true;
     s.previewPending = true;
     s.preview = { destination: "", command: "", error: "" };
@@ -917,6 +951,9 @@
         break;
       case "push-result":
         onPushResult(msg);
+        break;
+      case "copied":
+        onCopied(msg);
         break;
       case "reload":
         reload();

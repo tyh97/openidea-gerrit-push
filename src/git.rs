@@ -178,6 +178,29 @@ pub fn changed_files(repo: &str) -> usize {
     }
 }
 
+/// Commits reachable from HEAD but not from `base` (all of HEAD without one).
+pub fn ahead_count(repo: &str, base: Option<&str>) -> Option<u32> {
+    let range = match base {
+        Some(b) => format!("{b}..HEAD"),
+        None => "HEAD".to_string(),
+    };
+    let out = git(repo, &["rev-list", "--count", &range]).ok()?;
+    if out.status != Some(0) {
+        return None;
+    }
+    stdout_trimmed(&out).parse::<u32>().ok()
+}
+
+/// `git merge-base --is-ancestor`; `None` when git could not tell.
+pub fn is_ancestor(repo: &str, ancestor: &str, descendant: &str) -> Option<bool> {
+    let out = git(repo, &["merge-base", "--is-ancestor", ancestor, descendant]).ok()?;
+    match out.status {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 /// Commit of `<remote>/<target>` when it exists locally.
 pub fn base_commit(repo: &str, remote: &str, target: &str) -> Option<String> {
     let spec = format!("refs/remotes/{remote}/{target}^{{commit}}");
@@ -246,7 +269,7 @@ pub fn has_change_id(body: &str) -> bool {
         let Some(hex) = rest.trim().strip_prefix('I') else {
             return false;
         };
-        hex.len() >= 8 && hex.chars().all(|c| c.is_ascii_hexdigit())
+        hex.len() == 40 && hex.chars().all(|c| c.is_ascii_hexdigit())
     })
 }
 
@@ -263,6 +286,8 @@ pub struct CommitOutcome {
     pub short_hash: String,
     /// What `git commit` printed (hook output, the commit summary).
     pub output: String,
+    /// Something the user should see although the commit itself succeeded.
+    pub warning: Option<String>,
 }
 
 /// A failed commit: a user-facing reason plus any raw Git output.
@@ -300,6 +325,28 @@ fn normalized_path(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
+/// Whether a path is Windows-shaped (a drive letter, backslashes, or a UNC
+/// prefix), whose comparisons are case-insensitive. Decided from the path itself,
+/// not the compile target: the plugin runs as WASM (`target_os = "wasi"`) on every
+/// host OS, so `cfg!(windows)` would be false even on a Windows host.
+pub fn windows_style_path(path: &str) -> bool {
+    let p = path.trim_start();
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return true;
+    }
+    p.contains('\\') || p.starts_with("//")
+}
+
+/// Case-insensitive only when either side is Windows-shaped.
+fn same_path_text(a: &str, b: &str) -> bool {
+    if windows_style_path(a) || windows_style_path(b) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 /// Repository-relative path, accepting the absolute path the host reports in
 /// `CommitChange::path` or an already relative one.
 pub fn relative_to_repo(repo: &str, path: &str) -> Option<String> {
@@ -313,7 +360,7 @@ pub fn relative_to_repo(repo: &str, path: &str) -> Option<String> {
     }
     if full.len() > root.len() && full.is_char_boundary(root.len()) {
         let prefix = &full[..root.len()];
-        if prefix.eq_ignore_ascii_case(&root) && full.as_bytes().get(root.len()) == Some(&b'/') {
+        if same_path_text(prefix, &root) && full.as_bytes().get(root.len()) == Some(&b'/') {
             return Some(full[root.len() + 1..].to_string());
         }
     }
@@ -347,18 +394,37 @@ fn quote_path(path: &str) -> String {
     out
 }
 
+/// Byte offset of the first hunk header line (`@@`), or the diff's length when it
+/// holds none. A headerless diff starts with `@@`, so its first hunk is at 0.
+fn first_hunk_offset(diff: &str) -> usize {
+    let mut offset = 0;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("@@") {
+            return offset;
+        }
+        offset += line.len();
+    }
+    diff.len()
+}
+
+/// True when the region before the first hunk carries a file header.
+///
+/// Only that region is inspected: a hunk that deletes a line starting with `--`
+/// (an SQL `--` comment, for instance) shows up as `--- …`, which must not be
+/// mistaken for a `---` file header.
+fn has_file_header(diff: &str) -> bool {
+    let head = &diff[..first_hunk_offset(diff)];
+    head.lines().any(|line| {
+        line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("rename from ")
+    })
+}
+
 /// Builds a patch `git apply --cached` can apply to an index seeded at HEAD.
 /// The host's diff usually carries file headers already; when it only has the
 /// hunks (starting at `@@`), the `diff --git` / `---` / `+++` lines are added.
 fn apply_patch(rel: &str, diff: &str) -> String {
-    let first_hunk = diff.find("\n@@").unwrap_or(diff.len());
-    let head = &diff[..first_hunk.min(diff.len())];
-    let trimmed = head.trim_start();
-    let has_header = trimmed.starts_with("diff --git ")
-        || trimmed.starts_with("--- ")
-        || head.contains("\n--- ");
     let mut out = String::new();
-    if !has_header {
+    if !has_file_header(diff) {
         let quoted = quote_path(rel);
         out.push_str(&format!("diff --git a/{quoted} b/{quoted}\n--- a/{quoted}\n+++ b/{quoted}\n"));
     }
@@ -398,12 +464,112 @@ fn commit_error_message(output: &str) -> String {
     }
 }
 
+/// A stable per-repository index file in the plugin's private directory.
+///
+/// The plugin's own WASI has no preopened directory (fs.wit), so it cannot delete
+/// files itself; a fresh name per call would therefore litter `.git` forever.
+/// Instead the name is fixed per repository and `read-tree` re-seeds it from HEAD
+/// on every commit, so it never accumulates and never holds stale content. The
+/// host removes `plugin-dir` on uninstall; Git's own `<index>.lock` serialises
+/// concurrent commits in the same repository. Falls back to `.git` (still a fixed,
+/// re-seeded name) only if the private directory is unavailable.
+fn temp_index_path(repo: &str, git_dir: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized_path(repo).bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let dir = host::fs::plugin_dir().unwrap_or_else(|_| git_dir.to_string());
+    format!("{dir}/openidea-gerrit-push-{hash:016x}.index")
+}
+
+/// Mode and blob of `rel` at HEAD, when HEAD has that path.
+fn head_tree_entry(repo: &str, rel: &str) -> Result<Option<(String, String)>, CommitFailure> {
+    let mut argv = args(&["ls-tree", "-z", "--full-tree", "HEAD", "--"]);
+    argv.push(rel.to_string());
+    let out = git_with(repo, &argv, None, None)
+        .map_err(|e| CommitFailure::message(format!("读取 HEAD 中的 `{rel}` 失败：{e}")))?;
+    if out.status != Some(0) {
+        return Ok(None);
+    }
+    for record in out.stdout.split('\0') {
+        let Some((meta, path)) = record.split_once('\t') else { continue };
+        if path != rel {
+            continue;
+        }
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(kind), Some(sha)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if kind == "blob" {
+            return Ok(Some((mode.to_string(), sha.to_string())));
+        }
+    }
+    Ok(None)
+}
+
+/// Gives the temporary index the content HEAD holds at `old_rel` for the new path
+/// of a rename or copy whose diff arrived without a file header, so its hunks
+/// apply. A rename also drops the old path from the index; a copy keeps it.
+fn seed_old_content(
+    repo: &str,
+    old_rel: &str,
+    rel: &str,
+    status: &str,
+    env: (&str, &str),
+) -> Result<(), CommitFailure> {
+    let Some((mode, sha)) = head_tree_entry(repo, old_rel)? else {
+        return Err(CommitFailure::message(format!(
+            "`{rel}` 由 `{old_rel}` 重命名/复制而来，但 HEAD 中没有该旧路径，无法按勾选的改动块构造提交；请改用原生提交后再推送 Gerrit。"
+        )));
+    };
+    let mut argv = args(&["update-index", "--add", "--cacheinfo"]);
+    argv.push(mode);
+    argv.push(sha);
+    argv.push(rel.to_string());
+    let out = git_with(repo, &argv, Some(env), None)
+        .map_err(|e| CommitFailure::message(format!("准备重命名文件的提交内容失败（{rel}）：{e}")))?;
+    if out.status != Some(0) {
+        let detail = crate::compose_output(&out.stdout, &out.stderr);
+        return Err(CommitFailure {
+            error: format!(
+                "准备重命名文件的提交内容失败（{rel}）：{}",
+                first_line(&detail).unwrap_or_else(|| "git update-index 失败".into())
+            ),
+            output: detail,
+        });
+    }
+    if status == "renamed" {
+        let mut remove = args(&["update-index", "--force-remove"]);
+        remove.push(old_rel.to_string());
+        let out = git_with(repo, &remove, Some(env), None)
+            .map_err(|e| CommitFailure::message(format!("准备重命名文件的提交内容失败（{old_rel}）：{e}")))?;
+        if out.status != Some(0) {
+            let detail = crate::compose_output(&out.stdout, &out.stderr);
+            return Err(CommitFailure {
+                error: format!(
+                    "准备重命名文件的提交内容失败（{old_rel}）：{}",
+                    first_line(&detail).unwrap_or_else(|| "git update-index 失败".into())
+                ),
+                output: detail,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Progress hook for a commit: `done` units finished plus a short status; return
+/// `false` to stop before anything is committed.
+pub type Progress<'a> = dyn FnMut(u32, &str) -> bool + 'a;
+
 /// Commits exactly what the Commit window holds (message, included files and
 /// hunks, Amend) through a temporary index seeded at HEAD, then aligns the real
 /// index for the committed paths. Git hooks run normally, so a Gerrit
 /// `commit-msg` hook adds the Change-Id. The working tree and the real index are
 /// untouched until the commit itself succeeds.
-pub fn commit_draft(repo: &str, draft: &CommitDraft) -> Result<CommitOutcome, CommitFailure> {
+pub fn commit_draft(
+    repo: &str,
+    draft: &CommitDraft,
+    progress: &mut Progress<'_>,
+) -> Result<CommitOutcome, CommitFailure> {
     if draft.changes.is_empty() && !draft.amend {
         return Err(CommitFailure::message("提交窗口中没有已勾选的改动。"));
     }
@@ -431,7 +597,7 @@ pub fn commit_draft(repo: &str, draft: &CommitDraft) -> Result<CommitOutcome, Co
     if git_dir.is_empty() {
         return Err(CommitFailure::message("无法定位 Git 目录"));
     }
-    let index_path = format!("{git_dir}/openidea-gerrit-push-index");
+    let index_path = temp_index_path(repo, &git_dir);
     let env = ("GIT_INDEX_FILE", index_path.as_str());
 
     let head_out = git_with(repo, &args(&["rev-parse", "--verify", "--quiet", "HEAD"]), None, None)
@@ -447,7 +613,8 @@ pub fn commit_draft(repo: &str, draft: &CommitDraft) -> Result<CommitOutcome, Co
     }
 
     let mut touched: Vec<String> = Vec::new();
-    for change in &draft.changes {
+    let total = draft.changes.len() as u32;
+    for (i, change) in draft.changes.iter().enumerate() {
         let rel = match relative_to_repo(repo, &change.path) {
             Some(rel) if safe_rel(&rel) => rel,
             _ => {
@@ -479,35 +646,50 @@ pub fn commit_draft(repo: &str, draft: &CommitDraft) -> Result<CommitOutcome, Co
                 touched.push(path.clone());
             }
         }
-        if change.status == "modified" {
-            match change.diff.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-                Some(diff) => {
-                    let patch = apply_patch(&rel, diff);
-                    let out = git_with(
-                        repo,
-                        &args(&["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"]),
-                        Some(env),
-                        Some(&patch),
-                    )
-                    .map_err(|e| CommitFailure::message(format!("构造提交内容失败（{rel}）：{e}")))?;
-                    if out.status != Some(0) {
-                        let detail = crate::compose_output(&out.stdout, &out.stderr);
-                        return Err(CommitFailure {
-                            error: format!(
-                                "无法按提交窗口的勾选内容构造提交（{rel}）：{}",
-                                first_line(&detail).unwrap_or_else(|| "git apply 失败".into())
-                            ),
-                            output: detail,
-                        });
+        // Keep the host's 60 s commit budget alive and honour a cancel before the
+        // commit exists; nothing has been committed yet, so stopping is safe.
+        if !progress(i as u32 + 1, &format!("正在构造提交内容（{}/{}）：{rel}", i + 1, total)) {
+            return Err(CommitFailure::message("已取消：没有产生提交。"));
+        }
+        // A new or removed file is in the commit as a whole; every other status
+        // carries only the blocks the user kept, so stage exactly those blocks.
+        let partial = change.status != "added" && change.status != "deleted";
+        let diff = if partial { change.diff.as_deref().map(str::trim).filter(|d| !d.is_empty()) } else { None };
+        match diff {
+            Some(diff) => {
+                if !has_file_header(diff) {
+                    if let Some(old) = old_rel.as_deref() {
+                        if old != rel {
+                            seed_old_content(repo, old, &rel, change.status.as_str(), env)?;
+                        }
                     }
                 }
-                None => stage_paths(repo, &paths, env)?,
+                let patch = apply_patch(&rel, diff);
+                let out = git_with(
+                    repo,
+                    &args(&["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"]),
+                    Some(env),
+                    Some(&patch),
+                )
+                .map_err(|e| CommitFailure::message(format!("构造提交内容失败（{rel}）：{e}")))?;
+                if out.status != Some(0) {
+                    let detail = crate::compose_output(&out.stdout, &out.stderr);
+                    return Err(CommitFailure {
+                        error: format!(
+                            "无法按提交窗口的勾选内容构造提交（{rel}）：{}",
+                            first_line(&detail).unwrap_or_else(|| "git apply 失败".into())
+                        ),
+                        output: detail,
+                    });
+                }
             }
-        } else {
-            stage_paths(repo, &paths, env)?;
+            None => stage_paths(repo, &paths, env)?,
         }
     }
 
+    if !progress(total, "正在执行 git commit…") {
+        return Err(CommitFailure::message("已取消：没有产生提交。"));
+    }
     let mut commit_args = args(&["commit", "--cleanup=whitespace"]);
     if draft.amend {
         commit_args.push("--amend".into());
@@ -526,15 +708,27 @@ pub fn commit_draft(repo: &str, draft: &CommitDraft) -> Result<CommitOutcome, Co
         return Err(CommitFailure { error: commit_error_message(&output), output });
     }
     let hash = head_commit(repo).map_err(|e| CommitFailure::message(format!("读取新提交失败：{e}")))?;
+    let mut warning = None;
     if !touched.is_empty() {
         let mut reset_args = args(&["--literal-pathspecs", "reset", "-q", "HEAD", "--"]);
         reset_args.extend(touched.iter().cloned());
-        let _ = git_with(repo, &reset_args, None, None);
+        let detail = match git_with(repo, &reset_args, None, None) {
+            Ok(out) if out.status == Some(0) => String::new(),
+            Ok(out) => crate::compose_output(&out.stdout, &out.stderr),
+            Err(e) => e.to_string(),
+        };
+        if !detail.trim().is_empty() {
+            warning = Some(format!(
+                "已提交，但同步真实索引失败（{}）。这些文件可能仍显示为已暂存，请执行 git reset 修正。",
+                first_line(&detail).unwrap_or_else(|| "git reset 失败".into())
+            ));
+        }
     }
     Ok(CommitOutcome {
         short_hash: hash.chars().take(7).collect(),
         hash,
         output: crate::compose_output(&out.stdout, &out.stderr),
+        warning,
     })
 }
 
@@ -567,6 +761,8 @@ mod tests {
         assert!(!has_change_id("Fix foo\n\nSigned-off-by: A <a@b.com>\n"));
         assert!(!has_change_id("Change-Id: I123\n"));
         assert!(!has_change_id("Change-Id: not-a-sha\n"));
+        // Gerrit wants I + 40 hex: a short id must not be reported as present.
+        assert!(!has_change_id("Change-Id: I0123456789abcdef0123456789abcdef0123456\n"));
     }
 
     #[test]
@@ -597,8 +793,15 @@ mod tests {
             relative_to_repo("D:/work/proj", "D:\\work\\proj\\src\\a.rs").as_deref(),
             Some("src/a.rs")
         );
+        // Case handling follows the path's shape, not the build/host target, so
+        // both branches are exercised no matter where the test runs.
         assert_eq!(
             relative_to_repo("d:/Work/Proj/", "D:/work/proj/src/a.rs").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(relative_to_repo("/work/proj", "/Work/Proj/src/a.rs"), None);
+        assert_eq!(
+            relative_to_repo("/work/proj", "/work/proj/src/a.rs").as_deref(),
             Some("src/a.rs")
         );
         assert_eq!(relative_to_repo("/work/proj", "src/a.rs").as_deref(), Some("src/a.rs"));
@@ -616,5 +819,25 @@ mod tests {
         assert_eq!(apply_patch("src/a.rs", headered), headered);
         let with_dashes = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(apply_patch("src/a.rs", with_dashes), with_dashes);
+    }
+
+    #[test]
+    fn patch_is_not_fooled_by_deleted_double_dash_lines() {
+        // An SQL comment deleted inside the only hunk reads `--- note` in the diff.
+        let headerless = "@@ -1,3 +1,3 @@\n select 1;\n--- old note\n+-- new note\n select 2;\n";
+        let patch = apply_patch("db/schema.sql", headerless);
+        assert!(
+            patch.starts_with("diff --git a/db/schema.sql b/db/schema.sql\n--- a/db/schema.sql\n+++ b/db/schema.sql\n@@"),
+            "{patch}"
+        );
+        // Two headerless hunks: the deletion inside the first one is still a hunk line.
+        let two_hunks = "@@ -1,2 +1,2 @@\n--- a\n+-- b\n@@ -9,2 +9,2 @@\n-x\n+y\n";
+        assert!(apply_patch("db/other.sql", two_hunks).starts_with("diff --git a/db/other.sql"));
+        // A real header is kept as it is, even when a hunk deletes a `--` line.
+        let headered = "diff --git a/db/schema.sql b/db/schema.sql\nindex 111..222 100644\n--- a/db/schema.sql\n+++ b/db/schema.sql\n@@ -1,2 +1,2 @@\n--- old\n+-- new\n";
+        assert_eq!(apply_patch("db/schema.sql", headered), headered);
+        // A rename header without hunks counts as a header too.
+        let rename = "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n";
+        assert_eq!(apply_patch("b.txt", rename), rename);
     }
 }

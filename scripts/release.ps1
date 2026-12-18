@@ -48,6 +48,13 @@ $entries.Add([pscustomobject]@{ Source = (Join-Path $root 'dist/plugin.wasm'); N
 Get-ChildItem (Join-Path $root 'web') -File | Sort-Object Name | ForEach-Object {
     $entries.Add([pscustomobject]@{ Source = $_.FullName; Name = "web/$($_.Name)" })
 }
+# README 里引用了 docs/*.png，截图必须随包一起发布，否则包内 README 图裂
+$docs = Join-Path $root 'docs'
+if (Test-Path $docs) {
+    Get-ChildItem $docs -File | Sort-Object Name | ForEach-Object {
+        $entries.Add([pscustomobject]@{ Source = $_.FullName; Name = "docs/$($_.Name)" })
+    }
+}
 $archive = [System.IO.Compression.ZipFile]::Open($pkg, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
     foreach ($entry in $entries) {

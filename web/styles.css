@@ -428,7 +428,6 @@ select:disabled { opacity: 0.7; cursor: default; }
   z-index: 10;
 }
 .toast.show { opacity: 0.95; transform: translate(-50%, 0); }
-.copy-helper { position: fixed; left: -9999px; top: 0; opacity: 0; }
 
 @media (max-width: 860px) {
   .content { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
