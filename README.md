@@ -32,7 +32,7 @@
 `dist/plugin.wasm` 已随仓库构建好，可直接安装：
 
 1. 打开 **Settings › Plugins**。
-2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/dztan.gerrit-push-0.2.1.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
+2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/dztan.gerrit-push-0.2.2.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
 3. 在权限弹窗中允许：`project.read`、`vcs.read`、`process:git`、`storage`，以及可选的 `clipboard`（复制按钮使用）。
 4. 若通过 `openidea-plugin link` 链接开发，则把本文件夹加入 `links.json` 后在 **Settings › Plugins** 中 **Review Permissions…** 允许即可。
 

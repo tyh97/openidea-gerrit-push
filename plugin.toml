@@ -1,6 +1,6 @@
 id = "dztan.gerrit-push"
 name = "Gerrit Push"
-version = "0.2.1"
+version = "0.2.2"
 description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支提交组装成 refs/for/<目标分支>，可填写审核人（r=）、抄送人（cc=）、Topic、Hashtags 与 WIP/Ready 状态，一键推送并查看结果。
 
 【主要功能】
@@ -17,7 +17,8 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 """
 authors = ["dztan"]
 license = "MIT"
-change-notes = """0.2.1 — 提交并推送窗口在提交模式下也会显示当前分支已有的未推送提交（相对 <远端>/<目标分支>），并提示会连同本次新提交一起推送；已有提交带 Change-Id 标记，缺少 Change-Id 时需勾选确认。
+change-notes = """0.2.2 — 修复提交模式下「未推送的提交（与本次提交一起推送）」列表被隐藏的问题：弹窗中待提交改动与已有未推送提交现在同时显示。
+0.2.1 — 提交并推送窗口在提交模式下也会显示当前分支已有的未推送提交（相对 <远端>/<目标分支>），并提示会连同本次新提交一起推送；已有提交带 Change-Id 标记，缺少 Change-Id 时需勾选确认。
 0.2.0 — 一步提交并推送：提交工具窗口 / 提交对话框的消息上方工具栏新增「提交并推送 Gerrit…」按钮（commit.message 菜单入口，显示插件图标，悬停提示命令名）；弹窗显示提交窗口里勾选的改动与提交信息，点击「提交并推送 Gerrit」先按勾选执行 git commit（运行 Git 钩子生成/保留 Change-Id），随后推送到 refs/for/<当前分支>。支持只勾选部分文件 / 部分代码块、Amend（含仅改提交信息）；提交成功但推送失败时会明确提示并可直接继续推送。注意：Git 提交由插件调用 git commit 完成，不经过 IDE 的提交前检查与提交选项（作者/日期/Sign-off/Run Git hooks 开关）。
 0.1.2 — 目标分支默认改为跟随当前分支（当前在 feature-6.7 时自动生成 refs/for/feature-6.7），不再被上次保存的 master 覆盖；detached HEAD 时回退到 master。
 0.1.1 — 入口调整：点击顶部当前分支弹出的分支菜单里新增「推送到 Gerrit…」，紧挨原生的 更新项目 / 提交 / 推送 入口；命令标题改为「推送到 Gerrit…」。原右侧主工具栏图标已移除，可通过 Customize Main Toolbar 把本命令添加到左侧 VCS 控件旁。
