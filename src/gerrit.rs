@@ -192,6 +192,94 @@ pub fn command_preview(remote: &str, source: &str, destination: &str) -> String 
     format!("git push {remote} {}", refspec(source, destination))
 }
 
+/// What a remote URL looks like: a Gerrit server, a known non-Gerrit host,
+/// or an unrecognized (possibly self-hosted Gerrit) server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    Gerrit,
+    NotGerrit,
+    Unknown,
+}
+
+/// Splits a remote URL into (host, port, path). Understands ssh://, http(s)://
+/// and scp-like `user@host:path` forms; anything else yields empty parts.
+fn split_remote_url(url: &str) -> (String, String, String) {
+    let (authority, path) = if let Some(rest) = url
+        .strip_prefix("ssh://")
+        .or_else(|| url.strip_prefix("https://"))
+        .or_else(|| url.strip_prefix("http://"))
+    {
+        match rest.split_once('/') {
+            Some((a, p)) => (a.to_string(), format!("/{p}")),
+            None => (rest.to_string(), String::new()),
+        }
+    } else if !url.contains("://") {
+        match url.split_once(':') {
+            Some((left, right)) if !left.contains('/') => (left.to_string(), right.to_string()),
+            _ => (String::new(), String::new()),
+        }
+    } else {
+        (String::new(), String::new())
+    };
+    let authority = authority.rsplit_once('@').map(|(_, h)| h.to_string()).unwrap_or(authority);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), p.to_string()),
+        _ => (authority.clone(), String::new()),
+    };
+    (host, port, path)
+}
+
+/// Classifies a remote by URL shape and well-known hosts. Only known public
+/// non-Gerrit hosts are `NotGerrit`; self-hosted servers stay `Unknown` so a
+/// company Gerrit on a custom host keeps working. Positive Gerrit signals:
+/// the default Gerrit SSH port 29418, a gerrit/review host label, a /gerrit/
+/// path segment, or a remote literally named `gerrit`.
+pub fn classify_remote(name: &str, url: &str) -> RemoteKind {
+    if name.trim().eq_ignore_ascii_case("gerrit") {
+        return RemoteKind::Gerrit;
+    }
+    let (host, port, path) = split_remote_url(url.trim());
+    let host = host.to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    const NOT_GERRIT: &[&str] = &[
+        "github.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "gitee.com",
+        "codeberg.org",
+        "sourceforge.net",
+        "coding.net",
+        "gitcode.com",
+        "atomgit.com",
+        "dev.azure.com",
+    ];
+    if NOT_GERRIT.contains(&host) || host.ends_with(".visualstudio.com") || host.ends_with(".github.com") {
+        return RemoteKind::NotGerrit;
+    }
+    if port == "29418" {
+        return RemoteKind::Gerrit;
+    }
+    let first_label = host.split('.').next().unwrap_or("");
+    if first_label == "gerrit" || first_label == "review" {
+        return RemoteKind::Gerrit;
+    }
+    if path.contains("/gerrit/") || path.starts_with("gerrit/") {
+        return RemoteKind::Gerrit;
+    }
+    RemoteKind::Unknown
+}
+
+/// Why pushing to this remote is refused, or `None` when it may be Gerrit.
+pub fn not_gerrit_reason(name: &str, url: &str) -> Option<String> {
+    if classify_remote(name, url) != RemoteKind::NotGerrit {
+        return None;
+    }
+    let (host, _, _) = split_remote_url(url.trim());
+    Some(format!(
+        "远端 `{name}`（{host}）是 GitHub/GitLab 等已知非 Gerrit 服务，不支持推送到 refs/for/…。请改用 IDE 原生推送，或在窗口中选择 Gerrit 远端。"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +355,28 @@ mod tests {
             command_preview("origin", "HEAD", "refs/for/master%r=a@b.com"),
             "git push origin HEAD:refs/for/master%r=a@b.com"
         );
+    }
+
+    #[test]
+    fn classifies_remotes_into_gerrit_and_known_non_gerrit() {
+        use RemoteKind::*;
+        assert_eq!(classify_remote("origin", "https://github.com/tyh97/openidea-gerrit-push.git"), NotGerrit);
+        assert_eq!(classify_remote("origin", "git@github.com:tyh97/openidea-gerrit-push.git"), NotGerrit);
+        assert_eq!(classify_remote("origin", "ssh://git@github.com:22/tyh97/repo.git"), NotGerrit);
+        assert_eq!(classify_remote("origin", "https://gitlab.com/team/proj.git"), NotGerrit);
+        assert_eq!(classify_remote("origin", "https://gitee.com/team/proj.git"), NotGerrit);
+        assert_eq!(classify_remote("origin", "ssh://u@gerrit.example.com:29418/team/proj.git"), Gerrit);
+        assert_eq!(classify_remote("origin", "ssh://u@gerrit.example.com/team/proj.git"), Gerrit);
+        assert_eq!(classify_remote("origin", "ssh://u@10.0.0.8:29418/team/proj.git"), Gerrit);
+        assert_eq!(classify_remote("origin", "https://example.com/gerrit/team/proj"), Gerrit);
+        assert_eq!(classify_remote("gerrit", "https://example.com/team/proj"), Gerrit);
+        // Self-hosted servers of unknown kind must keep working.
+        assert_eq!(classify_remote("origin", "https://git.internal.example.com/team/proj.git"), Unknown);
+        assert_eq!(classify_remote("origin", "/local/path/repo.git"), Unknown);
+        let reason = not_gerrit_reason("origin", "https://github.com/a/b.git").expect("reason");
+        assert!(reason.contains("GitHub"), "{reason}");
+        assert!(reason.contains("github.com"), "{reason}");
+        assert!(not_gerrit_reason("origin", "ssh://u@gerrit.example.com:29418/p.git").is_none());
+        assert!(not_gerrit_reason("origin", "https://git.internal.example.com/p.git").is_none());
     }
 }

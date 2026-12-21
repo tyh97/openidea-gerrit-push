@@ -20,6 +20,8 @@
 - **推送反馈**：展示 `git push` 原始输出；提取 Change 链接；对常见失败（缺少 Change-Id、no new changes、认证失败、Change 已关闭、非快进等）给出中文原因提示。
 - **记住偏好**：上次的仓库、远端、审核人、抄送人、Topic、Hashtags、推送状态保存在插件本机存储中（目标分支每次按当前分支带出）。
 - **工作区提醒**：有未提交改动或 detached HEAD 时给出提示。
+- **状态栏常驻入口**：状态栏显示 `Gerrit ⇡ N` —— 当前分支领先 `<远端>/<分支>` 的提交数（含已推送待合入），点击直接打开推送窗口；提交、切换分支、fetch 后自动刷新（需 `events` 权限，拒绝后只在打开窗口或推送后刷新）。没有领先提交显示 `Gerrit ✓`；远端分支本地不存在（新分支或未 fetch）显示 `Gerrit ⇡ ?`。同时开多个项目窗口时互不串用：未初始化的窗口显示中性项（纯 Gerrit，不显示计数）；当前窗口在安装后的第一次焦点/光标信号（通常是关闭安装/权限弹窗、焦点回到编辑器时）初始化自己的计数，切换到其他窗口时该窗口再检测并显示自己的计数；已初始化窗口每 60 秒静默兜底刷新（窗口关闭即停止；刷新只读本机 git，不联网、不显示进度条）。宿主没有窗口焦点事件，激活瞬间无法定位焦点窗口，故当前窗口的初始化落在第一次焦点信号上。多仓库项目只统计默认仓库（上次使用或第一个发现的），可在推送窗口切换。
+- **非 Gerrit 远端识别**：远端是 GitHub / GitLab / Gitee / Bitbucket 等已知非 Gerrit 服务时，状态栏显示 `Gerrit ⚠`，推送窗口给出原因并禁用推送按钮（服务端同样拒绝）；请改用 IDE 原生推送。自建主机无法仅凭地址判断时仍按 Gerrit 尝试推送；SSH 29418 端口、gerrit/review 主机名、`/gerrit/` 路径或名为 `gerrit` 的远端会被识别为 Gerrit。
 
 ## 环境要求
 
@@ -29,11 +31,11 @@
 
 ## 安装
 
-`dist/plugin.wasm` 已随仓库构建好，可直接安装：
+安装包经 GitHub Releases 分发（`dist/` 构建产物不提交进仓库）：
 
 1. 打开 **Settings › Plugins**。
-2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/tyh97.gerrit-push-0.2.9.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
-3. 在权限弹窗中允许：`project.read`、`vcs.read`、`process:git`、`storage`，以及可选的 `clipboard`（复制按钮使用）。
+2. 齿轮菜单 › **Install Plugin from Package File…** 选择 Release 附件 `tyh97.gerrit-push-<version>.oiplugin`；或从源码安装：先 `pwsh scripts/release.ps1` 构建，再 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
+3. 在权限弹窗中允许：`project.read`、`vcs.read`、`process:git`、`storage`、`events`，以及可选的 `clipboard`（复制按钮使用）。
 4. 若通过 `openidea-plugin link` 链接开发，则把本文件夹加入 `links.json` 后在 **Settings › Plugins** 中 **Review Permissions…** 允许即可。
 
 ## 使用
@@ -121,6 +123,7 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 | `vcs.read` | 通过 IDE 的 VCS 映射发现项目内 / 外层的 Git 仓库根目录（失败时回退到 `git rev-parse --show-toplevel`） |
 | `process:git`（高风险） | 调用本机 `git` 读取远端 / 分支 / 提交并执行 `git push` |
 | `storage` | 记住表单偏好 |
+| `events` | 订阅 `vcs-changed` 事件：提交、切换分支、fetch 后自动刷新状态栏的未推送提交计数；拒绝后状态栏仍可用，但只在打开推送窗口或推送后刷新 |
 | `clipboard`（可选） | 页面「复制」按钮经插件调用宿主剪贴板 API 写入系统剪贴板；未授权或拒绝时提示手动选择文本复制（沙箱页面内不做兜底写入） |
 
 插件不会访问网络、不会读写项目文件；所有 Git 操作都由本机 `git` 完成，凭据沿用系统 git 配置。
@@ -136,6 +139,7 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 - **提交窗口内容变化的二次校验有限**：宿主只在提交窗口自身的命令 / 事件里返回 `pending-commit`；本插件的提交请求来自推送对话框，拿不到草稿时就改为校验「仓库 HEAD 是否在窗口打开后发生变化」并据此拒绝提交。弹窗是模态的，正常情况下用户改不了提交窗口；但外部进程若只改工作区、不产生新提交，这类改动不会被拦截。
 - **部分勾选如何落到提交里**：修改 / 重命名 / 复制 / 类型变更按宿主给出的改动块构造补丁，重命名与复制在没有文件头时会先把 HEAD 里的旧内容写进临时索引再应用改动块；若宿主给出的改动无法与 HEAD 对齐（例如旧路径不在 HEAD 中），会明确报错并提示改用原生提交，而不是把整个文件悄悄提交。新增 / 删除文件始终按整文件提交。
 - **不提供 Review 功能**：查看 Change、打分、评论等请到 Gerrit 网页；结果页会列出推送输出中的 Change 链接，可复制后打开。
+- **非 Gerrit 远端只识别已知公共主机**：GitHub/GitLab 等会被禁止推送；自建 GitLab 等与自建 Gerrit 无法仅凭 URL 区分，仍允许尝试推送（由 Gerrit 服务端拒绝）。
 - 窗口是模态对话框，不能同时开多个；重新执行命令会让已打开的窗口刷新仓库状态。
 - 项目根目录不是 Git 仓库时，依赖 IDE 的 VCS 仓库映射（`vcs.read`）找到子目录仓库；若 IDE 未识别，请在项目根目录执行一次 `git` 操作或直接用包含 `.git` 的目录作为项目打开。
 

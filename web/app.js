@@ -510,6 +510,8 @@
       disabled = true;
     } else if (s.loading) {
       disabled = true;
+    } else if (s.sel.pushBlocked) {
+      disabled = true;
     } else if (!el.targetInput.value.trim()) {
       disabled = true;
     } else if (s.previewPending || !s.preview.destination || s.preview.error) {
@@ -537,6 +539,8 @@
       setStatus(commitMode ? "正在提交并推送到 Gerrit，请稍候…" : "正在推送到 Gerrit，请稍候…", "");
     } else if (s.loading) {
       setStatus("正在读取仓库信息…", "");
+    } else if (s.sel.pushBlocked) {
+      setStatus(s.sel.pushBlocked, "error");
     } else if (commitMode && pending && pending.warning) {
       setStatus(pending.warning, "error");
     } else if (s.preview.error) {

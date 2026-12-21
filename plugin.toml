@@ -10,6 +10,8 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 · 审核与抄送：审核人对应 r=，抄送人对应 cc=，支持逗号/空格分隔多个邮箱或 Gerrit 用户名
 · 推送前预览：实时显示组装后的 ref 与完整 git push 命令
 · 推送反馈：展示 git push 的完整输出，提取 Change 链接，失败原因给出中文提示（如缺少 Change-Id、权限、no new changes）
+· 状态栏常驻入口：显示当前分支领先远端的提交数（Gerrit ⇡ N），点击打开推送窗口；提交、切换分支、fetch 后自动刷新
+· 非 Gerrit 远端识别：GitHub/GitLab 等已知非 Gerrit 远端显示 Gerrit ⚠ 并禁止推送，避免误推 refs/for/
 
 只做推送窗口的主要功能，不包含代码评审界面（Change 列表、打分、评论等仍在 Gerrit 网页完成）。
 
@@ -34,9 +36,12 @@ categories = ["vcs", "tools"]
 icon = "icon.svg"
 engines.openidea = "^1.25"
 wasm = "dist/plugin.wasm"
+# 启动完成即激活（状态栏常驻入口不需要先点命令）；VCS 变化时唤醒刷新计数；
+# 焦点/打开文件事件也唤醒：装好插件或新开窗口后，编辑器恢复/聚焦即激活并刷新本窗口计数
+activation = ["on-startup-finished", "on-event:vcs-changed", "on-event:editor-focused", "on-event:file-opened"]
 
 [capabilities]
-required = ["project.read", "vcs.read", "process:git", "storage"]
+required = ["project.read", "vcs.read", "process:git", "storage", "events"]
 optional = ["clipboard"]
 
 [capabilities.reasons]
@@ -44,6 +49,7 @@ optional = ["clipboard"]
 "vcs.read" = "识别项目内或外层的 Git 仓库根目录（worktree），用于选择要推送的仓库。"
 "process:git" = "调用本机 git 命令读取分支与提交信息，并执行 git push 到 refs/for/…；这是推送功能必需的高权限。"
 "storage" = "在本机记住上次填写的审核人、抄送人、Topic、Hashtags 与仓库/远端，卸载即清除。"
+"events" = "订阅 vcs-changed 事件：提交、切换分支、fetch 后自动刷新状态栏的未推送提交计数；拒绝后状态栏仍可用，但只在打开推送窗口或推送后刷新。"
 "clipboard" = "允许页面上的「复制」按钮把 ref、命令与 Change 链接写入系统剪贴板。"
 
 [[contributes.commands]]
@@ -85,6 +91,13 @@ mac = "Meta+Alt+Shift+G"
 command = "commit-and-push"
 key = "Ctrl+Alt+Shift+H"
 mac = "Meta+Alt+Shift+H"
+
+# 状态栏常驻入口：显示当前分支领先远端的提交数，点击打开推送窗口
+[[contributes.statusBar]]
+id = "gerrit-push"
+text = "Gerrit"
+tooltip = "Gerrit 推送状态（点击打开推送窗口）"
+command = "open-push"
 
 [[contributes.dialogs]]
 id = "push"

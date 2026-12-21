@@ -8,12 +8,65 @@ mod git;
 use gerrit::PushForm;
 use git::{CommitInfo, RemoteInfo};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
-use openidea_plugin::{CommitDraft, Error, Invocation, Plugin, host, register_plugin};
+use openidea_plugin::{
+    CommitDraft, Context, Error, Event, EventKind, Invocation, LogLevel, Plugin, StatusItem, host, register_plugin,
+};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VIEW: &str = "push";
 const PREFS_KEY: &str = "prefs";
+const STATUS_ITEM: &str = "gerrit-push";
+const STATUS_TIMER: &str = "gerrit-status";
+/// vcs-changed bursts (rebase, fetch) coalesce into one status refresh.
+const STATUS_DEBOUNCE_MS: u32 = 600;
+/// One-shot retry when activation happened before any project was open.
+/// Per-window safety net: keeps the count fresh even if no event arrives.
+const STATUS_POLL_TIMER: &str = "gerrit-status-poll";
+const STATUS_POLL_MS: u32 = 60_000;
+
+/// One project's computed status bar item plus the facts behind it.
+struct ComputedStatus {
+    item: StatusItem,
+    ahead: Option<u32>,
+    blocked: bool,
+}
+
+/// Plain fallback item without a count.
+fn plain_item(tooltip: &str) -> StatusItem {
+    StatusItem { text: "Gerrit".into(), tooltip: Some(tooltip.into()), command: Some("open-push".into()) }
+}
+
+/// The selected remote is a known non-Gerrit host: no count, a warning instead.
+fn blocked_item(reason: &str) -> StatusItem {
+    StatusItem {
+        text: "Gerrit ⚠".into(),
+        tooltip: Some(format!("{reason}\n点击打开 Gerrit 推送窗口")),
+        command: Some("open-push".into()),
+    }
+}
+
+/// Item for a known ahead count. `None`: the remote branch is not present
+/// locally (new branch or not fetched), count unknown.
+fn status_item_for(repo: &str, multi_repo: bool, branch: &str, remote: &str, target: &str, ahead: Option<u32>) -> StatusItem {
+    let (text, detail) = match ahead {
+        Some(0) => ("Gerrit ✓".to_string(), format!("分支 {branch} 没有领先 {remote}/{target} 的提交")),
+        Some(n) => (
+            format!("Gerrit ⇡ {n}"),
+            format!("分支 {branch} 领先 {remote}/{target} {n} 个提交（含已推送待合入）"),
+        ),
+        None => (
+            "Gerrit ⇡ ?".to_string(),
+            format!("远端分支 {remote}/{target} 本地不存在（新分支或未 fetch），无法统计提交数"),
+        ),
+    };
+    let mut tooltip = detail;
+    if multi_repo {
+        tooltip.push_str(&format!("\n仓库：{repo}（仅统计默认仓库，可在推送窗口切换）"));
+    }
+    tooltip.push_str("\n点击打开 Gerrit 推送窗口");
+    StatusItem { text, tooltip: Some(tooltip), command: Some("open-push".into()) }
+}
 
 /// What the plugin remembers between sessions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,6 +112,8 @@ struct State {
     dirty_files: usize,
     missing_change_ids: Vec<String>,
     hook_hint: String,
+    /// Known non-Gerrit remote (GitHub/GitLab…): push is refused with this reason.
+    push_blocked: Option<String>,
     form: FormDefaults,
     pending: Option<PendingView>,
 }
@@ -144,6 +199,10 @@ struct GerritPush {
     /// exposes the draft inside the commit window, so this is what the later
     /// `commit-push` message from the dialog can still compare against.
     pending_head: Option<String>,
+    /// Whether the current status refresh runs in a window command/event. A
+    /// windowless refresh (activation) must not paint project-specific values
+    /// into the global item shared by every window.
+    status_window_context: bool,
 }
 
 fn now_ms() -> u64 {
@@ -220,6 +279,123 @@ impl GerritPush {
         prefs.hashtags = form.hashtags.clone();
         prefs.wip = if form.wip.trim().is_empty() { "default".into() } else { form.wip.clone() };
         self.save_prefs(prefs);
+    }
+
+    /// Default repository for the status bar: the same choice the push dialog
+    /// makes without a pending draft (last used repo, else the first found).
+    fn status_repo(&mut self, repos: &[String]) -> Option<String> {
+        let prefs = self.prefs();
+        if !prefs.last_repo.is_empty() {
+            if let Some(found) = repos.iter().find(|r| same_root(r, &prefs.last_repo)) {
+                return Some(normalize_root(found));
+            }
+        }
+        repos.first().map(|r| normalize_root(r))
+    }
+
+    /// Compute one project's status bar item: how many commits the current
+    /// branch is ahead of `<remote>/<branch>` — what a push would send to
+    /// review. Best-effort: any git failure degrades to a plain "Gerrit" item.
+    fn compute_status(&mut self, project: Option<openidea_plugin::Project>) -> ComputedStatus {
+        host::log(
+            LogLevel::Info,
+            &format!(
+                "compute_status project={:?}",
+                project.as_ref().and_then(|p| p.root().ok())
+            ),
+        );
+        let Some(project) = project else {
+            return ComputedStatus { item: plain_item("打开项目后显示未推送提交数；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
+        };
+        // No host task here: a task paints a progress bar in the status bar on
+        // every refresh, which looks like background network activity. These
+        // are a few fast local git reads, well inside the default call budget;
+        // only push/commit/dialog builds (slow, user-initiated) open tasks.
+        let root = project.root().unwrap_or_default();
+        let repos = discover_repos(&project, &root);
+        let Some(repo) = self.status_repo(&repos) else {
+            return ComputedStatus { item: plain_item("未在当前项目中找到 Git 仓库；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
+        };
+        let remotes = git::remotes(&repo).unwrap_or_default();
+        if remotes.is_empty() {
+            return ComputedStatus { item: plain_item("该仓库没有配置 Git 远端；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
+        }
+        let prefs = self.prefs();
+        let remote = choose_remote(&remotes, "", &prefs.last_remote);
+        let remote_url = remote_url_of(&remotes, &remote);
+        host::log(
+            LogLevel::Info,
+            &format!(
+                "refresh repo={repo} remote={remote} url={remote_url} kind={:?}",
+                gerrit::classify_remote(&remote, &remote_url)
+            ),
+        );
+        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url) {
+            return ComputedStatus { item: blocked_item(&reason), ahead: None, blocked: true };
+        }
+        let branch = git::current_branch(&repo).unwrap_or_else(|_| "HEAD".into());
+        let target = choose_target("", &branch);
+        let base = git::base_commit(&repo, &remote, &target);
+        let ahead = base.as_deref().and_then(|b| git::ahead_count(&repo, Some(b)));
+        ComputedStatus {
+            item: status_item_for(&repo, repos.len() > 1, &branch, &remote, &target, ahead),
+            ahead,
+            blocked: false,
+        }
+    }
+
+    /// Refresh and publish this window's own item, then arm its safety-net
+    /// chain: the window keeps refreshing itself even when the host delivers
+    /// no focus/vcs events; the chain dies with the window.
+    fn refresh_status(&mut self, project: Option<openidea_plugin::Project>, window_context: bool) {
+        self.status_window_context = window_context;
+        let computed = self.compute_status(project);
+        if window_context {
+            self.publish_status(computed.item);
+            let _ = host::schedule(STATUS_POLL_TIMER, STATUS_POLL_MS);
+        }
+    }
+
+    /// Publish as a per-window override so several project windows never share
+    /// one count; fall back to the global item when the call has no invoking
+    /// window (activation), where a window override would be invalid.
+    fn publish_status(&self, item: StatusItem) {
+        if !self.status_window_context {
+            // Windowless (activation / init timer): a count or warning here would
+            // show in every project window. Keep the global item neutral.
+            host::set_status_item(
+                STATUS_ITEM,
+                &StatusItem {
+                    text: "Gerrit".into(),
+                    tooltip: Some("点击打开 Gerrit 推送窗口".into()),
+                    command: Some("open-push".into()),
+                },
+            );
+            host::log(LogLevel::Info, "status global neutral (windowless refresh)");
+            return;
+        }
+        if host::set_window_status_item(STATUS_ITEM, &item).is_ok() {
+            host::log(LogLevel::Info, &format!("status window override: {}", item.text));
+        } else {
+            host::set_status_item(STATUS_ITEM, &item);
+            host::log(LogLevel::Info, &format!("status global fallback: {}", item.text));
+        }
+    }
+
+    fn update_status_item(&mut self, ctx: &Invocation) {
+        self.refresh_status(ctx.project(), true);
+    }
+
+    fn apply_status_from_state(&mut self, state: &State) {
+        self.status_window_context = true;
+        let item = match &state.push_blocked {
+            Some(reason) => blocked_item(reason),
+            None => {
+                let ahead = if state.base_found { Some(state.ahead_count) } else { None };
+                status_item_for(&state.repo, state.repos.len() > 1, &state.branch, &state.remote, &state.target, ahead)
+            }
+        };
+        self.publish_status(item);
     }
 
     fn pending_view(&self, repo_hint: &str) -> Option<PendingView> {
@@ -351,13 +527,9 @@ impl GerritPush {
         state.missing_change_ids =
             state.commits.iter().filter(|c| !c.has_change_id).map(|c| c.hash.clone()).collect();
         state.dirty_files = git::changed_files(&repo);
-        let remote_url = state
-            .remotes
-            .iter()
-            .find(|r| r.name == state.remote)
-            .map(|r| if !r.push_url.trim().is_empty() { r.push_url.as_str() } else { r.fetch_url.as_str() })
-            .unwrap_or("");
-        state.hook_hint = hook_hint(remote_url);
+        let remote_url = remote_url_of(&state.remotes, &state.remote);
+        state.hook_hint = hook_hint(&remote_url);
+        state.push_blocked = gerrit::not_gerrit_reason(&state.remote, &remote_url);
         state.pending = self.pending_view(&repo);
         if let Some(pending) = &mut state.pending {
             if !state.repos.iter().any(|r| same_root(r, &pending.repo)) {
@@ -384,6 +556,9 @@ impl GerritPush {
                 let prefs = self.prefs();
                 let _task = host::begin_task("Gerrit Push", false);
                 let state = self.build_state(ctx, &prefs, "", "", "");
+                if state.fatal.is_none() {
+                    self.apply_status_from_state(&state);
+                }
                 post(serde_json::json!({ "op": "state", "reason": "init", "state": state }));
             }
             "refresh" => {
@@ -396,6 +571,11 @@ impl GerritPush {
                     prefs.last_repo = normalize_root(&state.repo);
                     prefs.last_remote = state.remote.clone();
                     self.save_prefs(prefs);
+                    // Follow the dialog only while its target is the default
+                    // (current branch); a typed target is a one-off push.
+                    if req.target.trim().is_empty() {
+                        self.apply_status_from_state(&state);
+                    }
                 }
                 post(serde_json::json!({ "op": "state", "reason": "refresh", "id": req.id, "state": state }));
             }
@@ -475,6 +655,9 @@ impl GerritPush {
         if !remotes.iter().any(|r| r.name == remote) {
             return failed_result(req.id, format!("远端 `{remote}` 不存在"), String::new(), None, None, started);
         }
+        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
+            return failed_result(req.id, reason, String::new(), None, None, started);
+        }
         if let Some(tip_hash) = tip.as_deref() {
             // Defence in depth: only a commit on HEAD's history may be pushed.
             if git::is_ancestor(&repo, tip_hash, "HEAD") == Some(false) {
@@ -498,6 +681,7 @@ impl GerritPush {
         task.report(1, Some(1), Some("推送完成"));
         drop(task);
         self.save_prefs_from_form(form);
+        self.update_status_item(ctx);
         match outcome {
             Ok(out) => {
                 let ok = out.status == Some(0);
@@ -583,6 +767,9 @@ impl GerritPush {
         let remotes = git::remotes(&repo).unwrap_or_default();
         if !remotes.iter().any(|r| r.name == remote) {
             return fail(format!("远端 `{remote}` 不存在"));
+        }
+        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
+            return fail(reason);
         }
         let Some(draft) = self.pending.clone() else {
             return fail("当前没有待提交的改动：请关闭本窗口，从提交窗口消息上方的「提交并推送 Gerrit…」按钮重新打开。".into());
@@ -683,6 +870,7 @@ impl GerritPush {
         task.report(units, Some(units), Some("完成"));
         drop(task);
         self.save_prefs_from_form(form);
+        self.update_status_item(ctx);
 
         let short = outcome.short_hash.clone();
         let mut combined = outcome.output.trim().to_string();
@@ -838,6 +1026,15 @@ fn discover_repos(project: &openidea_plugin::Project, project_root: &str) -> Vec
     }
     roots.sort();
     roots
+}
+
+/// Push URL of a remote, falling back to its fetch URL.
+fn remote_url_of(remotes: &[RemoteInfo], name: &str) -> String {
+    remotes
+        .iter()
+        .find(|r| r.name == name)
+        .map(|r| if !r.push_url.trim().is_empty() { r.push_url.clone() } else { r.fetch_url.clone() })
+        .unwrap_or_default()
 }
 
 fn choose_remote(remotes: &[RemoteInfo], override_name: &str, last: &str) -> String {
@@ -1014,6 +1211,59 @@ fn friendly_error(text: &str) -> String {
 }
 
 impl Plugin for GerritPush {
+    fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        if ctx.has("events") {
+            let _ = host::subscribe(EventKind::VcsChanged);
+            // Focus switches and restored/opened editors: refresh this window's
+            // own count so parallel project windows never show each other's.
+            let _ = host::subscribe(EventKind::EditorFocused);
+            let _ = host::subscribe(EventKind::FileOpened);
+            // Natural editing activity also starts a window's own chain.
+            let _ = host::subscribe(EventKind::CaretMoved);
+            let _ = host::subscribe(EventKind::FileSaved);
+            let _ = host::subscribe(EventKind::FilesChanged);
+        }
+        // If activation happens inside a window context, start this window's
+        // poll chain immediately: the timer carries this window, so the count
+        // appears without waiting for any event or dialog.
+        if host::set_window_status_item(STATUS_ITEM, &plain_item("点击打开 Gerrit 推送窗口")).is_ok() {
+            host::log(LogLevel::Info, "activate window-bound; poll chain armed");
+            let _ = host::schedule(STATUS_POLL_TIMER, 1000);
+            return Ok(());
+        }
+        // Windowless activation cannot know the focused window: leave the
+        // global item neutral ("normal state") for untouched windows. The
+        // current window initializes on its first focus/caret signal, other
+        // windows when the user switches to them.
+        host::set_status_item(STATUS_ITEM, &plain_item("点击打开 Gerrit 推送窗口"));
+        host::log(LogLevel::Info, "activate windowless; global item neutral");
+        Ok(())
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        for event in events {
+            host::log(LogLevel::Info, &format!("event {event:?}"));
+            match event {
+                // Commit / checkout / fetch: coalesce bursts into one refresh.
+                // Window focus / opened files refresh the same way, so switching
+                // between project windows corrects the count without a dialog.
+                Event::VcsChanged(_) | Event::EditorFocused(_) | Event::FileOpened(_) => {
+                    let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
+                }
+                // Caret/save/disk activity arrive as Other kinds; they are the
+                // signals that fire when focus enters another window's editor.
+                Event::Other { kind, .. }
+                    if matches!(kind.as_str(), "caret-moved" | "file-saved" | "files-changed") =>
+                {
+                    let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
+                }
+                Event::Timer(id) if id == STATUS_TIMER => self.update_status_item(ctx),
+                Event::Timer(id) if id == STATUS_POLL_TIMER => self.update_status_item(ctx),
+                _ => {}
+            }
+        }
+    }
+
     fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "open-push" => {
@@ -1364,7 +1614,7 @@ mod tests {
             amend: false,
             changes: vec![sample_change()],
         };
-        let plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None };
+        let plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None, ..Default::default() };
         let view = plugin.pending_view("/work/proj").expect("pending view");
         assert_eq!(view.subject, "feat: one-step push");
         assert_eq!(view.file_count, 1);
@@ -1425,7 +1675,7 @@ mod tests {
             changes: vec![sample_change()],
         };
         host.set_commit_draft(Some(draft.clone()));
-        let mut plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None };
+        let mut plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None, ..Default::default() };
         let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
         let result = plugin.commit_push_response(&PushReq { id: 11, form }, &host.invocation());
 
@@ -1485,7 +1735,7 @@ mod tests {
         };
         let edited = CommitDraft { revision: 2, ..draft.clone() };
         host.set_commit_draft(Some(edited));
-        let mut plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None };
+        let mut plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None, ..Default::default() };
         let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
         let result = plugin.commit_push_response(&PushReq { id: 12, form }, &host.invocation());
         assert!(!result.ok);
@@ -1528,6 +1778,7 @@ mod tests {
             prefs: None,
             pending: Some(draft),
             pending_head: Some("1111111111111111111111111111111111111111".into()),
+            ..Default::default()
         };
         let form = PushForm { repo: "/work/proj".into(), remote: "origin".into(), target: "master".into(), ..Default::default() };
         let result = plugin.commit_push_response(&PushReq { id: 13, form }, &host.invocation());
@@ -1549,5 +1800,162 @@ mod tests {
         assert!(messages
             .iter()
             .any(|m| m.contains("\"op\":\"copied\"") && m.contains("\"id\":7") && m.contains("\"ok\":true")));
+    }
+
+    /// Mock git for the status bar: branch feature-6.7, remote origin,
+    /// `base_found` controls whether origin/feature-6.7 exists locally and
+    /// `ahead` is the rev-list --count answer (None: the count call fails).
+    fn install_status_mock(ahead: Option<&str>, base_found: bool) -> openidea_plugin::mock::MockHost {
+        install_status_mock_remote("ssh://u@gerrit.example.com:29418/team/proj.git", ahead, base_found)
+    }
+
+    fn install_status_mock_remote(url: &str, ahead: Option<&str>, base_found: bool) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:git", "storage", "vcs.read", "events"]);
+        host.set_project_root(Some("/work/proj"));
+        let ahead = ahead.map(str::to_string);
+        let url = url.to_string();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("remote -v") {
+                out(0, &format!("origin\t{url} (fetch)\norigin\t{url} (push)\n"), "")
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "feature-6.7\n", "")
+            } else if joined.contains("for-each-ref") {
+                out(0, "origin/feature-6.7\norigin/master\n", "")
+            } else if joined.contains("refs/remotes/origin/feature-6.7") {
+                if base_found { out(0, "1111111111111111111111111111111111111111\n", "") } else { out(1, "", "") }
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(0, "0123456789abcdef0123456789abcdef01234567\n", "")
+            } else if joined.contains("rev-list --count") {
+                match &ahead {
+                    Some(n) => out(0, &format!("{n}\n"), ""),
+                    None => out(1, "", ""),
+                }
+            } else if joined.contains(" log ") {
+                out(0, "", "")
+            } else if joined.contains("status --porcelain") {
+                out(0, "", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+    #[test]
+    fn status_item_counts_ahead_commits_and_opens_the_push_dialog() {
+        let host = install_status_mock(Some("3"), true);
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        let items = host.status_items();
+        let item = items.get("gerrit-push").expect("status item");
+        assert_eq!(item.text, "Gerrit ⇡ 3");
+        assert_eq!(item.command.as_deref(), Some("open-push"));
+        let tooltip = item.tooltip.clone().unwrap_or_default();
+        assert!(tooltip.contains("feature-6.7"), "{tooltip}");
+        assert!(tooltip.contains("origin/feature-6.7"), "{tooltip}");
+    }
+
+    #[test]
+    fn status_item_shows_clean_when_nothing_is_ahead() {
+        let host = install_status_mock(Some("0"), true);
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ✓");
+    }
+
+    #[test]
+    fn status_item_marks_unknown_when_the_remote_branch_is_missing() {
+        let host = install_status_mock(None, false);
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        let item = &host.status_items()["gerrit-push"];
+        assert_eq!(item.text, "Gerrit ⇡ ?");
+        assert!(item.tooltip.clone().unwrap_or_default().contains("未 fetch"));
+    }
+
+    #[test]
+    fn vcs_events_debounce_into_one_status_refresh() {
+        let host = install_status_mock(Some("2"), true);
+        let mut plugin = GerritPush::default();
+        plugin.handle_events(
+            &[Event::VcsChanged("/work/proj".into()), Event::VcsChanged("/work/proj".into())],
+            &host.invocation(),
+        );
+        // Bursts only arm the timer; no git work before it fires.
+        assert_eq!(host.timers().get("gerrit-status"), Some(&600));
+        assert!(host.status_items().is_empty());
+        plugin.handle_events(&[Event::Timer("gerrit-status".into())], &host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 2");
+    }
+
+    #[test]
+    fn dialog_ready_updates_the_status_item() {
+        let host = install_status_mock(Some("3"), true);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 3");
+    }
+
+    #[test]
+    fn focus_and_file_events_refresh_the_windows_own_count() {
+        let host = install_status_mock(Some("1"), true);
+        let mut plugin = GerritPush::default();
+        plugin.handle_events(
+            &[Event::EditorFocused(Some("/work/proj/src/a.rs".into()))],
+            &host.invocation(),
+        );
+        assert_eq!(host.timers().get("gerrit-status"), Some(&600));
+        plugin.handle_events(&[Event::FileOpened("/work/proj/src/a.rs".into())], &host.invocation());
+        let fired = host.fire_timer("gerrit-status").expect("timer pending");
+        plugin.handle_events(&[fired], &host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 1");
+        // The window-context refresh arms the per-window safety-net poll.
+        assert_eq!(host.timers().get("gerrit-status-poll"), Some(&60_000));
+        // Status refreshes must not open a host task (status-bar progress bar).
+       assert!(host.tasks().is_empty(), "{:?}", host.tasks());
+   }
+
+    #[test]
+    fn caret_moved_other_event_arms_the_debounce() {
+        let host = install_status_mock(Some("1"), true);
+        let mut plugin = GerritPush::default();
+        plugin.handle_events(
+            &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
+        assert_eq!(host.timers().get("gerrit-status"), Some(&600));
+        assert!(host.status_items().is_empty());
+    }
+
+    #[test]
+    fn non_gerrit_remote_blocks_push_and_marks_the_status_item() {
+        let host = install_status_mock_remote("https://github.com/tyh97/openidea-gerrit-push.git", Some("1"), true);
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_none(), "{:?}", state.fatal);
+        assert!(state.push_blocked.is_some(), "github remote must be blocked");
+        plugin.update_status_item(&host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⚠");
+        let form = PushForm {
+            repo: "/work/proj".into(),
+            remote: "origin".into(),
+            target: "master".into(),
+            ..Default::default()
+        };
+        let result = plugin.push_response(&PushReq { id: 21, form }, &host.invocation());
+        assert!(!result.ok);
+        assert!(result.error.unwrap_or_default().contains("非 Gerrit"));
+        // Refused before any git push ran.
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")));
     }
 }
