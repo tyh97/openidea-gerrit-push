@@ -11,6 +11,7 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 · 推送前预览：实时显示组装后的 ref 与完整 git push 命令
 · 推送反馈：展示 git push 的完整输出，提取 Change 链接，失败原因给出中文提示（如缺少 Change-Id、权限、no new changes）
 · 推送完成通知：推送成功后弹出 IDE 通知，一键在浏览器打开 Change、复制 Change 链接，关闭弹窗后仍可操作
+· Amend HEAD 补 Change-Id：HEAD 缺少 Change-Id 且已装 commit-msg 钩子时，一键 amend --no-edit 由钩子生成并刷新提交列表（HEAD 播种的临时索引提交，暂存区改动不受影响）
 · 状态栏常驻入口：显示当前分支领先远端的提交数（Gerrit ⇡ N），点击打开推送窗口；提交、切换分支、fetch 后自动刷新
 · 非 Gerrit 远端识别：GitHub/GitLab 等已知非 Gerrit 远端显示 Gerrit ⚠ 并禁止推送，避免误推 refs/for/
 

@@ -605,6 +605,12 @@ impl GerritPush {
                 }
                 notify_push_result(&resp);
             }
+            "amend-head" => {
+                let id = value.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let repo = normalize_root(value.get("repo").and_then(|v| v.as_str()).unwrap_or(""));
+                let resp = self.amend_head_response(id, &repo, ctx);
+                post(resp);
+            }
             "copy" => {
                 // The page cannot reach the system clipboard from its sandboxed
                 // frame, so it asks the plugin, which holds the `clipboard` grant.
@@ -944,6 +950,49 @@ impl GerritPush {
                 }
             }
         }
+    }
+
+    /// One-click amend of HEAD so the installed commit-msg hook adds the
+    /// missing Change-Id; the page refreshes its commit list afterwards.
+    fn amend_head_response(&mut self, id: u64, repo: &str, ctx: &Invocation) -> serde_json::Value {
+        let fail = |message: String| serde_json::json!({ "op": "amend-result", "id": id, "ok": false, "message": message });
+        if repo.is_empty() {
+            return fail("请选择仓库".into());
+        }
+        let Some(project) = ctx.project() else {
+            return fail("没有打开的项目".into());
+        };
+        let repos = discover_repos(&project, &project.root().unwrap_or_default());
+        if !repos.iter().any(|r| same_root(r, repo)) {
+            return fail("所选仓库不在当前项目中，已拒绝执行。".into());
+        }
+        let task = host::begin_task("Amend HEAD (Change-Id)", true);
+        let mut progress = |message: &str| -> bool {
+            task.report(0, Some(2), Some(message));
+            !task.is_cancelled()
+        };
+        let result = git::amend_head_change_id(repo, &mut progress);
+        task.report(2, Some(2), Some("完成"));
+        drop(task);
+        if result.ok {
+            // The plugin moved HEAD itself: keep the commit-window guard in
+            // sync so a pending commit-and-push draft is not rejected as stale.
+            if let Some(draft) = &self.pending {
+                if draft_in_repo(draft, repo) {
+                    self.pending_head = result.new_hash.clone();
+                }
+            }
+            self.update_status_item(ctx);
+        }
+        serde_json::json!({
+            "op": "amend-result",
+            "id": id,
+            "ok": result.ok,
+            "message": result.message,
+            "output": result.output,
+            "oldHash": result.old_hash,
+            "newHash": result.new_hash,
+        })
     }
 }
 
@@ -2176,5 +2225,69 @@ mod tests {
             sent[0].actions[0].argument.as_deref(),
             Some("https://gerrit.example.com/c/team/proj/+/12345")
         );
+    }
+
+    #[test]
+    fn amend_head_message_updates_the_pending_head_guard() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        let amended = Rc::new(RefCell::new(false));
+        let state = amended.clone();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            let done = *state.borrow();
+            if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("commit --amend") {
+                *state.borrow_mut() = true;
+                out(0, "[master 3333333] feat: test\n", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                if done { out(0, "3333333333333333333333333333333333333333\n", "") } else { out(0, "1111111111111111111111111111111111111111\n", "") }
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "master\n", "")
+            } else if joined.contains("diff --cached --quiet") {
+                out(0, "", "")
+            } else if joined.contains("rev-parse --verify --quiet") {
+                out(1, "", "")
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.ends_with(" status") {
+                out(0, "On branch master\nnothing to commit, working tree clean\n", "")
+            } else if joined.contains("rev-parse --git-path hooks/commit-msg") {
+                out(0, ".git/hooks/commit-msg\n", "")
+            } else if joined.contains("hash-object --no-filters") {
+                out(0, "abcabcabcabcabcabcabcabcabcabcabcabcabca\n", "")
+            } else if joined.contains("log -1 --format=%B HEAD") {
+                if done { out(0, "feat: test\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n", "") } else { out(0, "feat: test\n", "") }
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        let draft = CommitDraft { revision: 9, message: "feat: test".into(), amend: false, changes: vec![sample_change()] };
+        let mut plugin = GerritPush {
+            prefs: None,
+            pending: Some(draft),
+            pending_head: Some("1111111111111111111111111111111111111111".into()),
+            ..Default::default()
+        };
+        plugin.handle_message(r#"{"op":"amend-head","id":41,"repo":"/work/proj"}"#, &host.invocation());
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        assert!(messages.iter().any(|m| m.contains("\"op\":\"amend-result\"") && m.contains("\"ok\":true")), "{messages:?}");
+        // The plugin moved HEAD itself, so the commit-window guard must follow.
+        assert_eq!(plugin.pending_head.as_deref(), Some("3333333333333333333333333333333333333333"));
+        // A repository outside the project is refused before any git call.
+        plugin.handle_message(r#"{"op":"amend-head","id":42,"repo":"/elsewhere/other"}"#, &host.invocation());
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        assert!(messages.iter().any(|m| m.contains("\"id\":42") && m.contains("不在当前项目中")));
     }
 }

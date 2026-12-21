@@ -73,6 +73,9 @@
     fatal: null,
     mode: "push",
     lastResultCommitted: false,
+    amending: false,
+    amendId: 0,
+    amendResult: null,
   };
 
   let previewTimer = 0;
@@ -367,6 +370,48 @@
         ? missing.length + " 个已有未推送提交缺少 Change-Id，按此推送时 Gerrit 通常会拒绝。"
         : missing.length + " 个将推送的提交缺少 Change-Id，Gerrit 通常会拒绝推送。";
       body.appendChild(title);
+      // One-click fix for HEAD only: amend --no-edit lets the installed
+      // commit-msg hook generate the Change-Id. Older commits need rebase.
+      const head = commits[0];
+      const headIncluded = commitMode || !s.tip || (head && s.tip === head.hash);
+      if (head && !head.hasChangeId && headIncluded && sel.branch !== "HEAD") {
+        const row = document.createElement("div");
+        row.className = "amend-row";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn";
+        btn.textContent = "Amend HEAD 补 Change-Id";
+        btn.disabled = s.amending;
+        btn.title = "git commit --amend --no-edit：由已安装的 commit-msg 钩子为 HEAD 生成 Change-Id；用 HEAD 播种的临时索引提交，暂存区改动不受影响；只修复最新提交";
+        btn.addEventListener("click", () => {
+          if (s.amending) return;
+          s.amending = true;
+          s.amendResult = null;
+          s.amendId += 1;
+          send({ op: "amend-head", id: s.amendId, repo: sel.repo });
+          renderCommits();
+        });
+        row.appendChild(btn);
+        if (s.amending) {
+          const busy = document.createElement("span");
+          busy.className = "notice-sub";
+          busy.textContent = "正在 amend…";
+          row.appendChild(busy);
+        }
+        body.appendChild(row);
+        if (s.amendResult) {
+          const r = document.createElement("div");
+          r.className = "notice-sub " + (s.amendResult.ok ? "amend-ok" : "amend-err");
+          r.textContent = s.amendResult.message || "";
+          body.appendChild(r);
+          if (s.amendResult.output) {
+            const pre = document.createElement("pre");
+            pre.className = "amend-output";
+            pre.textContent = s.amendResult.output;
+            body.appendChild(pre);
+          }
+        }
+      }
       if (sel.hookHint) {
         const sub = document.createElement("div");
         sub.className = "notice-sub";
@@ -643,6 +688,9 @@
     s.pushing = false;
     s.result = null;
     s.lastResultCommitted = false;
+    s.amending = false;
+    s.amendResult = null;
+    s.amendId += 1;
     // Invalidate any refresh still in flight so its state cannot replace init.
     s.activeRefreshId = -1;
     document.body.classList.remove("result-mode");
@@ -743,6 +791,8 @@
     const commits = st.commits || [];
     s.tip = commits.length ? commits[0].hash : "";
     s.allowMissing = false;
+    s.amending = false;
+    s.amendResult = null;
     s.preview = { destination: "", command: "", error: "" };
     s.previewPending = true;
 
@@ -777,6 +827,23 @@
     updatePreviewUI();
     updatePushEnabled();
     send({ op: "refresh", id: id, repo: selection.repo, remote: selection.remote, target: selection.target });
+  }
+
+  function onAmendResult(msg) {
+    if (msg.id !== s.amendId) return;
+    s.amending = false;
+    s.amendResult = msg;
+    if (msg.ok) {
+      toast(msg.message || "已 amend HEAD，Change-Id 已补齐");
+      // HEAD changed: re-read the commit list so badges and the preview follow.
+      refreshState({
+        repo: s.sel ? s.sel.repo : "",
+        remote: s.sel ? s.sel.remote : "",
+        target: el.targetInput.value.trim(),
+      });
+    } else {
+      renderCommits();
+    }
   }
 
   // ---------------------------------------------------------------- push
@@ -958,6 +1025,9 @@
         break;
       case "copied":
         onCopied(msg);
+        break;
+      case "amend-result":
+        onAmendResult(msg);
         break;
       case "reload":
         reload();

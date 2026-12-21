@@ -278,6 +278,151 @@ pub fn push(repo: &str, remote: &str, refspec: &str) -> Result<ProcessOutput, Er
     git(repo, &["push", remote, refspec])
 }
 
+/// Result of the one-click HEAD amend that lets the commit-msg hook add a
+/// missing Change-Id.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmendResult {
+    pub ok: bool,
+    pub message: String,
+    /// Raw output of `git commit --amend` (hook output, rejection reasons).
+    pub output: String,
+    pub old_hash: String,
+    pub new_hash: Option<String>,
+}
+
+/// HEAD's full commit message, when HEAD exists.
+pub fn head_message(repo: &str) -> Option<String> {
+    let out = git(repo, &["log", "-1", "--format=%B", "HEAD"]).ok()?;
+    if out.status == Some(0) { Some(out.stdout) } else { None }
+}
+
+/// Whether git would find a commit-msg hook to run. `rev-parse --git-path`
+/// answers the effective path (it respects core.hooksPath and worktrees);
+/// `hash-object` reads any readable file, so it doubles as an existence
+/// check without needing fs grants on the repository.
+fn commit_msg_hook_installed(repo: &str) -> bool {
+    let Ok(out) = git(repo, &["rev-parse", "--git-path", "hooks/commit-msg"]) else { return false };
+    if out.status != Some(0) { return false; }
+    let path = stdout_trimmed(&out);
+    if path.is_empty() { return false; }
+    git(repo, &["hash-object", "--no-filters", &path]).map(|o| o.status == Some(0)).unwrap_or(false)
+}
+
+/// One-click `git commit --amend --no-edit` so the installed commit-msg hook
+/// adds the missing Change-Id to HEAD. The amend commits a private temporary
+/// index seeded from HEAD (the same mechanism as the one-step commit), so
+/// staged changes are never swept into the rewritten commit and the real
+/// index and working tree stay untouched. Refuses a moving target: detached
+/// HEAD, an in-progress merge/cherry-pick/rebase, a missing hook, or a HEAD
+/// that already carries a Change-Id. Only HEAD is fixed; older commits still
+/// need an interactive rebase.
+pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) -> AmendResult {
+    let fail = |message: String| AmendResult { message, ..Default::default() };
+    let head = match head_commit(repo) {
+        Ok(h) => h,
+        Err(_) => return fail("仓库还没有任何提交，无法 amend。".into()),
+    };
+    let old_short: String = head.chars().take(7).collect();
+    let branch = current_branch(repo).unwrap_or_default();
+    if branch.is_empty() || branch == "HEAD" {
+        return fail("当前处于分离头指针（detached HEAD）状态，请先切换到分支再补齐 Change-Id。".into());
+    }
+    // Informational only: the private index below keeps staged changes out of
+    // the amended commit, so a dirty staging area is no longer a refusal.
+    let staged = git(repo, &["diff", "--cached", "--quiet"]).map(|o| o.status == Some(1)).unwrap_or(false);
+    // Live operation state, not leftover refs: a quit or interrupted rebase
+    // keeps REBASE_HEAD behind for reference while no rebase is running, so
+    // the ref alone must not refuse. `git status` (forced C locale) reports
+    // the sequencer's real state; MERGE_HEAD only exists during a real merge.
+    let status_out = git_with(repo, &args(&["status"]), Some(("LC_ALL", "C")), None);
+    let status_text = match status_out {
+        Ok(out) if out.status == Some(0) => out.stdout,
+        _ => return fail("无法读取仓库状态（git status），已拒绝 amend。".into()),
+    };
+    if status_text.contains("rebase in progress") {
+        return fail("仓库正处于 rebase 过程中，请先完成（git rebase --continue）或中止（git rebase --abort）后再补齐 Change-Id。".into());
+    }
+    if status_text.contains("You are currently cherry-picking") {
+        return fail("仓库正处于 cherry-pick 过程中，请先完成或中止后再补齐 Change-Id。".into());
+    }
+    if status_text.contains("You are currently reverting") {
+        return fail("仓库正处于 revert 过程中，请先完成或中止后再补齐 Change-Id。".into());
+    }
+    if let Ok(out) = git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
+        if out.status == Some(0) {
+            return fail("仓库正处于 merge 过程中，请先完成或中止后再补齐 Change-Id。".into());
+        }
+    }
+    if !commit_msg_hook_installed(repo) {
+        return fail("未检测到 commit-msg 钩子：请先按提示安装 Gerrit 的 commit-msg 钩子，再补齐 Change-Id。".into());
+    }
+    if has_change_id(&head_message(repo).unwrap_or_default()) {
+        return fail("HEAD 已带 Change-Id，无需 amend。".into());
+    }
+    if !progress("正在准备临时索引…") {
+        return fail("已取消。".into());
+    }
+    let git_dir = match git(repo, &["rev-parse", "--absolute-git-dir"]) {
+        Ok(out) if out.status == Some(0) => stdout_trimmed(&out),
+        _ => return fail("无法读取仓库的 Git 目录。".into()),
+    };
+    let index_path = temp_index_path(repo, &git_dir);
+    let env = ("GIT_INDEX_FILE", index_path.as_str());
+    // Seed the private index with exactly HEAD's tree: the amend then rewrites
+    // only the message (hook adds Change-Id), never the staged content.
+    match git_with(repo, &args(&["read-tree", "HEAD"]), Some(env), None) {
+        Ok(out) if out.status == Some(0) => {}
+        Ok(out) => return fail(format!("播种临时索引失败：{}", first_line(&out.stderr).unwrap_or_default())),
+        Err(e) => return fail(format!("播种临时索引失败：{e}")),
+    }
+    if !progress("正在 amend HEAD…") {
+        return fail("已取消。".into());
+    }
+    let out = match git_with(repo, &args(&["commit", "--amend", "--no-edit"]), Some(env), None) {
+        Ok(out) => out,
+        Err(e) => return fail(format!("执行 git commit --amend 失败：{e}")),
+    };
+    let mut output = out.stdout.trim().to_string();
+    let stderr = out.stderr.trim();
+    if !stderr.is_empty() {
+        if !output.is_empty() { output.push('\n'); }
+        output.push_str(stderr);
+    }
+    if out.status != Some(0) {
+        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| "未知原因".into());
+        return AmendResult {
+            ok: false,
+            message: format!("amend 失败（Git 或钩子拒绝），HEAD 未变：{reason}"),
+            output,
+            old_hash: head,
+            new_hash: None,
+        };
+    }
+    let new_head = head_commit(repo).unwrap_or_default();
+    let new_short: String = new_head.chars().take(7).collect();
+    let new_message = head_message(repo).unwrap_or_default();
+    if !has_change_id(&new_message) {
+        return AmendResult {
+            ok: false,
+            message: format!("已 amend（{old_short} → {new_short}），但提交信息仍没有 Change-Id：请确认 commit-msg 钩子是 Gerrit 官方版本，且未设置 gerrit.createChangeId=false。"),
+            output,
+            old_hash: head,
+            new_hash: Some(new_head),
+        };
+    }
+    let change_id = new_message
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("Change-Id:"))
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let mut message = format!("已 amend HEAD（{old_short} → {new_short}），Change-Id 已补齐：{change_id}。直接推送即可更新评审。");
+    if staged {
+        message.push_str("暂存区改动保持原样，未被并入。");
+    }
+    AmendResult { ok: true, message, output, old_hash: head, new_hash: Some(new_head) }
+}
+
 /// What a successful `commit_draft` created.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -839,5 +984,194 @@ mod tests {
         // A rename header without hunks counts as a header too.
         let rename = "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n";
         assert_eq!(apply_patch("b.txt", rename), rename);
+    }
+
+    /// Mock git for the amend-HEAD flow; the HEAD hash/message answers flip
+    /// once `git commit --amend` has run.
+    struct AmendMockCfg {
+        staged: bool,
+        detached: bool,
+        hook: bool,
+        head_has_id: bool,
+        merge: bool,
+        rebase: bool,
+        cherry: bool,
+        commit_fails: bool,
+        new_has_id: bool,
+    }
+    impl Default for AmendMockCfg {
+        fn default() -> Self {
+            Self { staged: false, detached: false, hook: true, head_has_id: false, merge: false, rebase: false, cherry: false, commit_fails: false, new_has_id: true }
+        }
+    }
+    fn install_amend_mock(cfg: AmendMockCfg) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git"]);
+        host.set_project_root(Some("/work/proj"));
+        let amended = Rc::new(RefCell::new(false));
+        let state = amended.clone();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            let done = *state.borrow();
+            if joined.contains("commit --amend") {
+                if cfg.commit_fails {
+                    out(1, "", "pre-commit hook failed: lint errors")
+                } else {
+                    *state.borrow_mut() = true;
+                    out(0, "[master 3333333] feat: x\n 1 file changed, 0 insertions(+), 0 deletions(-)\n", "")
+                }
+            } else if joined.contains("rev-parse --verify HEAD") {
+                if done { out(0, "3333333333333333333333333333333333333333\n", "") } else { out(0, "1111111111111111111111111111111111111111\n", "") }
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, if cfg.detached { "HEAD\n" } else { "master\n" }, "")
+            } else if joined.contains("diff --cached --quiet") {
+                out(if cfg.staged { 1 } else { 0 }, "", "")
+            } else if joined.ends_with(" status") {
+                if cfg.rebase {
+                    out(0, "interactive rebase in progress; onto 1111111\nLast command done (1 command done):\n   pick 2222222 feat\n", "")
+                } else if cfg.cherry {
+                    out(0, "On branch master\nYou are currently cherry-picking commit 2222222.\n", "")
+                } else {
+                    out(0, "On branch master\nnothing to commit, working tree clean\n", "")
+                }
+            } else if joined.contains("rev-parse --verify --quiet MERGE_HEAD") {
+                out(if cfg.merge { 0 } else { 1 }, if cfg.merge { "9999999999999999999999999999999999999999\n" } else { "" }, "")
+            } else if joined.contains("rev-parse --verify --quiet") {
+                out(1, "", "")
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.contains("rev-parse --git-path hooks/commit-msg") {
+                out(0, ".git/hooks/commit-msg\n", "")
+            } else if joined.contains("hash-object --no-filters") {
+                if cfg.hook { out(0, "abcabcabcabcabcabcabcabcabcabcabcabcabca\n", "") } else { out(128, "", "fatal: could not open '.git/hooks/commit-msg' for reading: No such file or directory") }
+            } else if joined.contains("log -1 --format=%B HEAD") {
+                let with_id = if done { cfg.new_has_id } else { cfg.head_has_id };
+                if with_id { out(0, "feat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n", "") } else { out(0, "feat: x\n", "") }
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+    #[test]
+    fn amend_head_adds_change_id_via_hook() {
+        let host = install_amend_mock(AmendMockCfg::default());
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("1111111 → 3333333"), "{}", result.message);
+        assert!(result.message.contains("I0123456789abcdef0123456789abcdef01234567"));
+        assert_eq!(result.old_hash, "1111111111111111111111111111111111111111");
+        assert_eq!(result.new_hash.as_deref(), Some("3333333333333333333333333333333333333333"));
+        assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn amend_head_leaves_staged_changes_alone() {
+        let host = install_amend_mock(AmendMockCfg { staged: true, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("暂存区改动保持原样"), "{}", result.message);
+        // The amend commits the private index seeded from HEAD, not the real one.
+        let runs = host.process_runs();
+        let seed = runs.iter().find(|r| r.args.iter().any(|a| a == "read-tree")).expect("read-tree ran");
+        assert!(seed.env.iter().any(|(k, v)| k == "GIT_INDEX_FILE" && v.contains("openidea-gerrit-push-")));
+        let commit = runs.iter().find(|r| r.args.iter().any(|a| a == "--amend")).expect("amend ran");
+        assert!(commit.env.iter().any(|(k, v)| k == "GIT_INDEX_FILE" && v.contains("openidea-gerrit-push-")));
+    }
+
+    #[test]
+    fn amend_head_stops_when_cancelled() {
+        let host = install_amend_mock(AmendMockCfg::default());
+        let result = amend_head_change_id("/work/proj", &mut |_| false);
+        assert!(!result.ok);
+        assert!(result.message.contains("已取消"), "{}", result.message);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn amend_head_refuses_detached_head() {
+        let host = install_amend_mock(AmendMockCfg { detached: true, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(!result.ok);
+        assert!(result.message.contains("分离头指针"), "{}", result.message);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn amend_head_refuses_without_hook() {
+        let host = install_amend_mock(AmendMockCfg { hook: false, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(!result.ok);
+        assert!(result.message.contains("钩子"), "{}", result.message);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn amend_head_refuses_when_head_already_has_id() {
+        let host = install_amend_mock(AmendMockCfg { head_has_id: true, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(!result.ok);
+        assert!(result.message.contains("无需 amend"), "{}", result.message);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn amend_head_refuses_during_merge() {
+        let host = install_amend_mock(AmendMockCfg { merge: true, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(!result.ok);
+        assert!(result.message.contains("merge 过程中"), "{}", result.message);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn amend_head_refuses_during_rebase() {
+        let host = install_amend_mock(AmendMockCfg { rebase: true, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(!result.ok);
+        assert!(result.message.contains("rebase 过程中"), "{}", result.message);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn amend_head_ignores_leftover_rebase_head_ref() {
+        // A quit rebase leaves REBASE_HEAD behind on a clean branch: the guard
+        // must consult git status, not the leftover ref.
+        let host = install_amend_mock(AmendMockCfg::default());
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(result.ok, "{}", result.message);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "REBASE_HEAD")));
+    }
+
+    #[test]
+    fn amend_head_reports_hook_rejection() {
+        let host = install_amend_mock(AmendMockCfg { commit_fails: true, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(!result.ok);
+        assert!(result.message.contains("HEAD 未变"), "{}", result.message);
+        assert!(result.output.contains("pre-commit hook failed"));
+        assert!(result.new_hash.is_none());
+        assert_eq!(result.old_hash, "1111111111111111111111111111111111111111");
+        let _ = host;
+    }
+
+    #[test]
+    fn amend_head_flags_missing_generated_id() {
+        let host = install_amend_mock(AmendMockCfg { new_has_id: false, ..Default::default() });
+        let result = amend_head_change_id("/work/proj", &mut |_| true);
+        assert!(!result.ok);
+        assert!(result.message.contains("gerrit.createChangeId"), "{}", result.message);
+        assert_eq!(result.new_hash.as_deref(), Some("3333333333333333333333333333333333333333"));
+        let _ = host;
     }
 }

@@ -19,6 +19,7 @@
 - **推送前预览**：实时显示组装后的 ref 与完整 `git push` 命令，可一键复制。
 - **推送反馈**：展示 `git push` 原始输出；提取 Change 链接；对常见失败（缺少 Change-Id、no new changes、认证失败、Change 已关闭、非快进等）给出中文原因提示。
 - **推送完成通知**：推送成功后弹出 IDE 通知，带「打开 Change」「复制链接」按钮，关闭弹窗后也能一键在浏览器打开评审页面；一次推送多个 Change 时可打开全部（最多 10 个，超出部分提示在弹窗内复制）或复制全部链接。失败不弹通知，原因与原始输出仍在弹窗内。
+- **Amend HEAD 补 Change-Id**：将推送的提交缺少 Change-Id 且缺的是最新提交（HEAD）时，警告框内提供「Amend HEAD 补 Change-Id」按钮：一键执行 `git commit --amend --no-edit`，由已安装的 `commit-msg` 钩子生成 Change-Id，随后自动刷新提交列表。暂存区已有改动也不受影响：amend 通过从 HEAD 播种的私有临时索引提交（与一步提交同一机制），只重写 HEAD 的提交信息，真实暂存区与工作区保持原样；要求非 detached HEAD、无进行中的 merge/cherry-pick/rebase（按 `git status` 的真实操作状态判断，历史 rebase 残留的 `REBASE_HEAD` 引用不会误拦）；未装钩子或 HEAD 已带 Change-Id 时拒绝执行并说明原因。只修复 HEAD，更早的提交仍需 `git rebase -i` 配合钩子补齐。
 - **记住偏好**：上次的仓库、远端、审核人、抄送人、Topic、Hashtags、推送状态保存在插件本机存储中（目标分支每次按当前分支带出）。
 - **工作区提醒**：有未提交改动或 detached HEAD 时给出提示。
 - **状态栏常驻入口**：状态栏显示 `Gerrit ⇡ N` —— 当前分支领先 `<远端>/<分支>` 的提交数（含已推送待合入），点击直接打开推送窗口；提交、切换分支、fetch 后自动刷新（需 `events` 权限，拒绝后只在打开窗口或推送后刷新）。没有领先提交显示 `Gerrit ✓`；远端分支本地不存在（新分支或未 fetch）显示 `Gerrit ⇡ ?`。同时开多个项目窗口时互不串用：未初始化的窗口显示中性项（纯 Gerrit，不显示计数）；当前窗口在安装后的第一次焦点/光标信号（通常是关闭安装/权限弹窗、焦点回到编辑器时）初始化自己的计数，切换到其他窗口时该窗口再检测并显示自己的计数；已初始化窗口每 60 秒静默兜底刷新（窗口关闭即停止；刷新只读本机 git，不联网、不显示进度条）。宿主没有窗口焦点事件，激活瞬间无法定位焦点窗口，故当前窗口的初始化落在第一次焦点信号上。多仓库项目只统计默认仓库（上次使用或第一个发现的），可在推送窗口切换。
@@ -195,6 +196,8 @@ pwsh scripts/release.ps1
 | 页面 → 插件 | `push` | 执行 `git push` |
 | 插件 → 页面 | `push-result` | `ok`、`summary`、`error`、`output`、`links`、`exitCode`、`durationMs` 等 |
 | 页面 → 插件 | `commit-push` | 一步提交并推送：按提交窗口 draft 执行 `git commit`，再 `git push` 到 Gerrit（`state.pending` 存在时可用） |
+| 页面 → 插件 | `amend-head` | 一键 amend HEAD 补 Change-Id（`repo` 指定仓库；需已装 commit-msg 钩子；暂存区改动不受影响） |
+| 插件 → 页面 | `amend-result` | `ok`、`message`、`output`、`oldHash`、`newHash`；成功后页面刷新提交列表，提交模式下同步更新 HEAD 守卫 |
 | 页面 → 插件 | `copy` | 把文本写入系统剪贴板（由插件调用宿主 `clipboard` 能力） |
 | 插件 → 页面 | `copied` | 复制结果（`ok` / `error`），页面据此提示成功或“请允许 clipboard 权限” |
 | 插件 → 页面 | `push-result`（提交模式） | 额外包含 `committed`、`commitHash`；提交成功但推送失败时 `committed: true, ok: false` |
