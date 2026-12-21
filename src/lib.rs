@@ -113,12 +113,26 @@ struct State {
     ahead_count: u32,
     commits_truncated: bool,
     dirty_files: usize,
+    /// Tracked worktree changes the amend-and-push flow can fold into HEAD
+    /// (push mode only; `None` when the tree is clean or in commit mode).
+    worktree: Option<WorktreeView>,
     missing_change_ids: Vec<String>,
     hook_hint: String,
     /// Known non-Gerrit remote (GitHub/GitLab…): push is refused with this reason.
     push_blocked: Option<String>,
     form: FormDefaults,
     pending: Option<PendingView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeView {
+    /// At most the first 200 changes; `total` carries the real count.
+    files: Vec<git::TrackedChange>,
+    total: usize,
+    truncated: bool,
+    /// Untracked new files, which the amend flow never folds in.
+    untracked: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -191,6 +205,8 @@ struct PushResult {
     refspec: Option<String>,
     committed: bool,
     commit_hash: Option<String>,
+    /// True for results of the amend-and-push flow, successful or not.
+    amended: bool,
 }
 
 #[derive(Default)]
@@ -546,6 +562,20 @@ impl GerritPush {
                 });
             }
         }
+        // The amend-and-push offer: tracked worktree changes that could be
+        // folded into HEAD. Push mode only; commit mode has its own draft.
+        if state.pending.is_none() && state.dirty_files > 0 {
+            let changes = git::tracked_changes(&repo);
+            if !changes.is_empty() {
+                let total = changes.len();
+                state.worktree = Some(WorktreeView {
+                    files: changes.iter().take(200).cloned().collect(),
+                    total,
+                    truncated: total > 200,
+                    untracked: git::untracked_count(&repo),
+                });
+            }
+        }
         state
     }
 
@@ -610,6 +640,14 @@ impl GerritPush {
                 let repo = normalize_root(value.get("repo").and_then(|v| v.as_str()).unwrap_or(""));
                 let resp = self.amend_head_response(id, &repo, ctx);
                 post(resp);
+            }
+            "amend-push" => {
+                let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                let resp = self.amend_push_response(&req, ctx);
+                if let Ok(v) = serde_json::to_value(&resp) {
+                    post(v);
+                }
+                notify_push_result(&resp);
             }
             "copy" => {
                 // The page cannot reach the system clipboard from its sandboxed
@@ -723,6 +761,7 @@ impl GerritPush {
                     refspec: Some(spec),
                     committed: false,
                     commit_hash: None,
+                    amended: false,
                 }
             }
             Err(e) => {
@@ -751,6 +790,7 @@ impl GerritPush {
                 refspec: None,
                 committed: false,
                 commit_hash: None,
+                amended: false,
             }
         };
         let built = match gerrit::build_ref(form) {
@@ -870,6 +910,7 @@ impl GerritPush {
                     refspec: Some(spec),
                     committed: false,
                     commit_hash: None,
+                    amended: false,
                 };
             }
         };
@@ -928,6 +969,7 @@ impl GerritPush {
                     refspec: Some(spec),
                     committed: true,
                     commit_hash: Some(outcome.hash),
+                    amended: false,
                 }
             }
             Err(e) => {
@@ -947,6 +989,7 @@ impl GerritPush {
                     refspec: Some(spec),
                     committed: true,
                     commit_hash: Some(outcome.hash),
+                    amended: false,
                 }
             }
         }
@@ -994,6 +1037,220 @@ impl GerritPush {
             "newHash": result.new_hash,
         })
     }
+
+    /// Amend HEAD with the tracked worktree changes and push the result as a
+    /// new patch set of the same Gerrit Change: the commit message (and its
+    /// Change-Id) rides along, so reviewers see an update, not a new Change.
+    fn amend_push_response(&mut self, req: &PushReq, ctx: &Invocation) -> PushResult {
+        let started = now_ms();
+        let form = &req.form;
+        let fail = |message: String| -> PushResult {
+            PushResult {
+                op: "push-result",
+                id: req.id,
+                ok: false,
+                error: Some(message.clone()),
+                summary: message,
+                output: String::new(),
+                links: Vec::new(),
+                command: String::new(),
+                exit_code: None,
+                duration_ms: now_ms().saturating_sub(started),
+                destination: None,
+                refspec: None,
+                committed: false,
+                commit_hash: None,
+                amended: true,
+            }
+        };
+        let built = match gerrit::build_ref(form) {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let repo = normalize_root(&form.repo);
+        let remote = form.remote.trim().to_string();
+        if repo.is_empty() {
+            return fail("请选择仓库".into());
+        }
+        if remote.is_empty() {
+            return fail("请选择远端".into());
+        }
+        if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
+            return fail("远端名称无效".into());
+        }
+        let Some(project) = ctx.project() else {
+            return fail("没有打开的项目".into());
+        };
+        let repos = discover_repos(&project, &project.root().unwrap_or_default());
+        if !repos.iter().any(|r| same_root(r, &repo)) {
+            return fail("所选仓库不在当前项目中，已拒绝执行。".into());
+        }
+        let remotes = git::remotes(&repo).unwrap_or_default();
+        if !remotes.iter().any(|r| r.name == remote) {
+            return fail(format!("远端 `{remote}` 不存在"));
+        }
+        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
+            return fail(reason);
+        }
+        let head = match git::head_commit(&repo) {
+            Ok(h) => h,
+            Err(_) => return fail("仓库还没有任何提交，无法 amend。".into()),
+        };
+        // Amending rewrites HEAD, so pushing an older selected tip would carry
+        // commits the user did not agree to send; only HEAD itself is allowed.
+        match gerrit::parse_tip(form.tip.as_deref()) {
+            Ok(Some(tip)) if !tip.eq_ignore_ascii_case(&head) => {
+                return fail("Amend 并更新补丁集只推送 HEAD（最新提交）：请把「推送至此」选回最新提交后再试。".into());
+            }
+            Ok(_) => {}
+            Err(e) => return fail(e),
+        }
+        let destination = Some(built.destination.clone());
+        let spec = gerrit::refspec("HEAD", &built.destination);
+        let command = gerrit::command_preview(&remote, "HEAD", &built.destination);
+        let task = host::begin_task("Amend & Push to Gerrit", true);
+        task.report(0, Some(4), Some("正在检查工作区…"));
+        // `report` renews the host's 60 s budget; a cancel stops before the
+        // amend exists, so nothing half-committed is left behind.
+        let mut progress = |message: &str| -> bool {
+            task.report(1, Some(4), Some(message));
+            !task.is_cancelled()
+        };
+        let outcome = match git::amend_with_worktree(&repo, &mut progress) {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                task.report(0, Some(4), Some("Amend 失败"));
+                drop(task);
+                return PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok: false,
+                    error: Some(failure.error.clone()),
+                    summary: failure.error,
+                    output: clip_output(&failure.output),
+                    links: Vec::new(),
+                    command,
+                    exit_code: None,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination,
+                    refspec: Some(spec),
+                    committed: false,
+                    commit_hash: None,
+                    amended: true,
+                };
+            }
+        };
+        // The plugin moved HEAD itself: keep the commit-window guard in sync
+        // so a pending commit-and-push draft is not rejected as stale.
+        if let Some(draft) = &self.pending {
+            if draft_in_repo(draft, &repo) {
+                self.pending_head = Some(outcome.hash.clone());
+            }
+        }
+        let short = outcome.short_hash.clone();
+        let old_short: String = outcome.old_hash.chars().take(7).collect();
+        let mut combined = outcome.output.trim().to_string();
+        if let Some(warning) = outcome.warning.clone() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(&warning);
+        }
+        if !outcome.change_id_preserved {
+            // The amend exists but pushing it would open a different Change:
+            // stop here and tell the user exactly what happened.
+            task.report(4, Some(4), Some("Change-Id 丢失，未推送"));
+            drop(task);
+            self.update_status_item(ctx);
+            let message = format!(
+                "已 Amend（{old_short} → {short}），但提交信息的 Change-Id 丢失或变化，未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本。可返回修改后重新推送。"
+            );
+            return PushResult {
+                op: "push-result",
+                id: req.id,
+                ok: false,
+                error: Some(message.clone()),
+                summary: message,
+                output: clip_output(&combined),
+                links: Vec::new(),
+                command,
+                exit_code: None,
+                duration_ms: now_ms().saturating_sub(started),
+                destination,
+                refspec: Some(spec),
+                committed: true,
+                commit_hash: Some(outcome.hash),
+                amended: true,
+            };
+        }
+        task.report(2, Some(4), Some("Amend 完成，正在推送到 Gerrit…"));
+        let pushed = git::push(&repo, &remote, &spec);
+        task.report(4, Some(4), Some("完成"));
+        drop(task);
+        self.save_prefs_from_form(form);
+        self.update_status_item(ctx);
+        match pushed {
+            Ok(out) => {
+                let ok = out.status == Some(0);
+                let push_output = compose_output(&out.stdout, &out.stderr);
+                if !push_output.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push_str("\n\n");
+                    }
+                    combined.push_str(&push_output);
+                }
+                let output = clip_output(&combined);
+                let links = extract_links(&output);
+                let error = if ok { None } else { Some(friendly_error(&output)) };
+                let summary = if ok {
+                    if links.is_empty() {
+                        format!("已 Amend {short}（并入 {} 个文件）并推送到 Gerrit", outcome.file_count)
+                    } else {
+                        format!("已 Amend {short}（并入 {} 个文件），推送成功，已更新 {} 个 Change", outcome.file_count, links.len())
+                    }
+                } else {
+                    format!("已 Amend {short}，但推送失败：{}", error.clone().unwrap_or_default())
+                };
+                PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok,
+                    error,
+                    summary,
+                    output,
+                    links,
+                    command,
+                    exit_code: out.status,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination,
+                    refspec: Some(spec),
+                    committed: true,
+                    commit_hash: Some(outcome.hash),
+                    amended: true,
+                }
+            }
+            Err(e) => {
+                let message = format!("已 Amend {short}，但执行 git push 失败：{e}");
+                PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok: false,
+                    error: Some(message.clone()),
+                    summary: message,
+                    output: clip_output(&combined),
+                    links: Vec::new(),
+                    command,
+                    exit_code: None,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination,
+                    refspec: Some(spec),
+                    committed: true,
+                    commit_hash: Some(outcome.hash),
+                    amended: true,
+                }
+            }
+        }
+    }
 }
 
 fn failed_result(
@@ -1019,6 +1276,7 @@ fn failed_result(
         refspec,
         committed: false,
         commit_hash: None,
+        amended: false,
     }
 }
 
@@ -1044,7 +1302,8 @@ fn notify_push_result(result: &PushResult) {
         NotificationAction::new(open_label, "open-change").argument(open_arg),
         NotificationAction::new(copy_label, "copy-change-link").argument(result.links.join("\n")),
     ];
-    if let Err(e) = host::notify_with_actions(NotificationLevel::Info, "Gerrit 推送成功", &result.summary, &actions) {
+    let title = if result.amended { "Gerrit 补丁集已更新" } else { "Gerrit 推送成功" };
+    if let Err(e) = host::notify_with_actions(NotificationLevel::Info, title, &result.summary, &actions) {
         host::log(LogLevel::Warn, &format!("推送成功通知发送失败：{e}"));
     }
 }
@@ -2289,5 +2548,162 @@ mod tests {
         plugin.handle_message(r#"{"op":"amend-head","id":42,"repo":"/elsewhere/other"}"#, &host.invocation());
         let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
         assert!(messages.iter().any(|m| m.contains("\"id\":42") && m.contains("不在当前项目中")));
+    }
+
+    /// Mock git for the full amend-and-push flow: HEAD/message flip after the
+    /// amend; the push answer and Change-Id survival are configurable.
+    fn install_amend_push_mock(push_status: i32, push_stderr: &str, id_lost: bool) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read", "events"]);
+        host.set_project_root(Some("/work/proj"));
+        let amended = Rc::new(RefCell::new(false));
+        let state = amended.clone();
+        let push_stderr = push_stderr.to_string();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            let done = *state.borrow();
+            if joined.contains("remote -v") {
+                out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains(" push ") {
+                out(push_status, "", &push_stderr)
+            } else if joined.contains("diff HEAD --name-status") {
+                out(0, "M\0src/a.rs\0", "")
+            } else if joined.contains("status --porcelain") {
+                out(0, " M src/a.rs\n?? new.txt\n", "")
+            } else if joined.contains("commit --amend") {
+                *state.borrow_mut() = true;
+                out(0, "[master 3333333] feat: x\n 1 file changed\n", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                if done { out(0, "3333333333333333333333333333333333333333\n", "") } else { out(0, "1111111111111111111111111111111111111111\n", "") }
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "master\n", "")
+            } else if joined.ends_with(" status") {
+                out(0, "On branch master\nChanges not staged for commit:\n  modified: src/a.rs\n", "")
+            } else if joined.contains("rev-parse --verify --quiet MERGE_HEAD") {
+                out(1, "", "")
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.contains(" add ") {
+                out(0, "", "")
+            } else if joined.contains("reset -q HEAD") {
+                out(0, "", "")
+            } else if joined.contains("log -1 --format=%B HEAD") {
+                if done && id_lost { out(0, "feat: x\n", "") } else { out(0, "feat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n", "") }
+            } else if joined.contains("for-each-ref") {
+                out(0, "origin/master\n", "")
+            } else if joined.contains("rev-parse --verify --quiet refs/remotes/") {
+                out(0, "9999999999999999999999999999999999999999\n", "")
+            } else if joined.contains("rev-list --count") {
+                out(0, "1\n", "")
+            } else if joined.contains(" log ") {
+                out(0, "", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+    const AMEND_PUSH_MSG: &str = r#"{"op":"amend-push","id":51,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#;
+
+    #[test]
+    fn amend_push_success_updates_change_and_notifies() {
+        let host = install_amend_push_mock(
+            0,
+            "To ssh://u@gerrit.example.com:29418/team/proj.git\n * [new branch] HEAD -> refs/for/master\nremote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo\n",
+            false,
+        );
+        let draft = CommitDraft { revision: 9, message: "feat: test".into(), amend: false, changes: vec![sample_change()] };
+        let mut plugin = GerritPush {
+            prefs: None,
+            pending: Some(draft),
+            pending_head: Some("1111111111111111111111111111111111111111".into()),
+            ..Default::default()
+        };
+        plugin.handle_message(AMEND_PUSH_MSG, &host.invocation());
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(result.contains("\"committed\":true"), "{result}");
+        assert!(result.contains("\"amended\":true"), "{result}");
+        assert!(result.contains("已 Amend 3333333"), "{result}");
+        // The push carried HEAD to refs/for/master after the amend.
+        let push = host.process_runs().into_iter().find(|r| r.args.iter().any(|a| a == "push")).expect("git push ran");
+        assert!(push.args.iter().any(|a| a == "HEAD:refs/for/master"));
+        // The plugin moved HEAD itself: the commit-window guard must follow.
+        assert_eq!(plugin.pending_head.as_deref(), Some("3333333333333333333333333333333333333333"));
+        let sent = host.notifications_with_actions();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].notification.title, "Gerrit 补丁集已更新");
+        assert_eq!(sent[0].actions[0].command, "open-change");
+    }
+
+    #[test]
+    fn amend_push_failure_after_amend_keeps_commit() {
+        let host = install_amend_push_mock(1, "! [remote rejected] HEAD -> refs/for/master (no new changes)", false);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(AMEND_PUSH_MSG, &host.invocation());
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(result.contains("\"committed\":true"), "{result}");
+        assert!(result.contains("已 Amend"), "{result}");
+        assert!(host.notifications_with_actions().is_empty());
+    }
+
+    #[test]
+    fn amend_push_stops_when_change_id_lost() {
+        let host = install_amend_push_mock(0, "should not push", true);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(AMEND_PUSH_MSG, &host.invocation());
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(result.contains("\"committed\":true"), "{result}");
+        assert!(result.contains("Change-Id 丢失或变化"), "{result}");
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")));
+    }
+
+    #[test]
+    fn amend_push_refuses_older_tip_and_outside_repo() {
+        let host = install_amend_push_mock(0, "", false);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":52,"form":{"repo":"/work/proj","remote":"origin","target":"master","tip":"9999999999999999999999999999999999999999"}}"#,
+            &host.invocation(),
+        );
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        assert!(messages.iter().any(|m| m.contains("\"id\":52") && m.contains("只推送 HEAD")), "{messages:?}");
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":53,"form":{"repo":"/elsewhere/other","remote":"origin","target":"master"}}"#,
+            &host.invocation(),
+        );
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        assert!(messages.iter().any(|m| m.contains("\"id\":53") && m.contains("不在当前项目中")), "{messages:?}");
+    }
+
+    #[test]
+    fn state_lists_tracked_worktree_changes_for_amend() {
+        let host = install_amend_push_mock(0, "", false);
+        let mut plugin = GerritPush::default();
+        let prefs = plugin.prefs();
+        let state = plugin.build_state(&host.invocation(), &prefs, "", "", "");
+        let wt = state.worktree.expect("worktree view present");
+        assert_eq!(wt.total, 1);
+        assert_eq!(wt.files[0].path, "src/a.rs");
+        assert_eq!(wt.untracked, 1);
+        assert!(!wt.truncated);
     }
 }

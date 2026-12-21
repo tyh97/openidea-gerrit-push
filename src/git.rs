@@ -423,6 +423,201 @@ pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) 
     AmendResult { ok: true, message, output, old_hash: head, new_hash: Some(new_head) }
 }
 
+/// A tracked file's worktree change relative to HEAD, as `git diff HEAD
+/// --name-status -z` reports it. Untracked files are deliberately absent:
+/// the amend flow never sweeps new files into the rewritten commit.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedChange {
+    pub path: String,
+    /// Rename/copy source when git detected one (diff.renames).
+    pub old_path: Option<String>,
+    /// `added`, `modified`, `deleted`, `renamed`, `copied` or `type-changed`.
+    pub status: String,
+}
+
+/// Parses `git diff HEAD --name-status -z` output. With `-z` paths are raw
+/// (no quoting); rename/copy records carry the old path as an extra field.
+pub fn parse_name_status_z(output: &str) -> Vec<TrackedChange> {
+    let mut changes = Vec::new();
+    let mut tokens = output.split('\0').filter(|t| !t.is_empty());
+    while let Some(status) = tokens.next() {
+        let kind = status.chars().next().unwrap_or(' ');
+        let (label, old_path) = match kind {
+            'R' => ("renamed", tokens.next().map(str::to_string)),
+            'C' => ("copied", tokens.next().map(str::to_string)),
+            'A' => ("added", None),
+            'D' => ("deleted", None),
+            'T' => ("type-changed", None),
+            'M' => ("modified", None),
+            _ => continue,
+        };
+        let Some(path) = tokens.next() else { break };
+        changes.push(TrackedChange { path: path.to_string(), old_path, status: label.to_string() });
+    }
+    changes
+}
+
+/// Worktree changes of tracked files relative to HEAD (staged + unstaged).
+pub fn tracked_changes(repo: &str) -> Vec<TrackedChange> {
+    match git(repo, &["diff", "HEAD", "--name-status", "-z"]) {
+        Ok(out) if out.status == Some(0) => parse_name_status_z(&out.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// Untracked files (`??` in porcelain status); the amend flow leaves them out.
+pub fn untracked_count(repo: &str) -> usize {
+    match git(repo, &["status", "--porcelain"]) {
+        Ok(out) if out.status == Some(0) => out.stdout.lines().filter(|l| l.starts_with("??")).count(),
+        _ => 0,
+    }
+}
+
+/// The `Change-Id: I…` footer value of a commit message, when present.
+pub fn change_id_of(body: &str) -> Option<String> {
+    let value = body.lines().find_map(|l| l.trim_start().strip_prefix("Change-Id:"))?.trim().to_string();
+    if has_change_id(&format!("Change-Id: {value}")) { Some(value) } else { None }
+}
+
+/// What `amend_with_worktree` produced: the rewritten HEAD and whether the
+/// original Change-Id survived the commit-msg hook.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeAmendOutcome {
+    pub hash: String,
+    pub short_hash: String,
+    pub old_hash: String,
+    pub output: String,
+    pub warning: Option<String>,
+    pub file_count: usize,
+    /// False when the amended message lost (or changed) its Change-Id; the
+    /// caller must not push then, or Gerrit would open a different Change.
+    pub change_id_preserved: bool,
+}
+
+/// Amends HEAD with every tracked worktree change (staged and unstaged) and
+/// keeps the commit message, so the existing Change-Id rides along and the
+/// next push updates the same Gerrit Change as a new patch set. Untracked
+/// files are never swept in. Uses the same private temporary index as the
+/// one-step commit; the real index is aligned afterwards and the working
+/// tree stays untouched. Refuses detached HEAD, an in-progress merge/
+/// cherry-pick/rebase/revert, a HEAD without Change-Id, and an empty
+/// tracked diff.
+pub fn amend_with_worktree(repo: &str, progress: &mut dyn FnMut(&str) -> bool) -> Result<WorktreeAmendOutcome, CommitFailure> {
+    let fail = |message: String| CommitFailure::message(message);
+    let head = head_commit(repo).map_err(|_| fail("仓库还没有任何提交，无法 amend。".into()))?;
+    let branch = current_branch(repo).unwrap_or_default();
+    if branch.is_empty() || branch == "HEAD" {
+        return Err(fail("当前处于分离头指针（detached HEAD）状态，请先切换到分支再 Amend 更新补丁集。".into()));
+    }
+    // Live operation state, not leftover refs (same guard as the Change-Id amend).
+    let status_out = git_with(repo, &args(&["status"]), Some(("LC_ALL", "C")), None);
+    let status_text = match status_out {
+        Ok(out) if out.status == Some(0) => out.stdout,
+        _ => return Err(fail("无法读取仓库状态（git status），已拒绝 amend。".into())),
+    };
+    if status_text.contains("rebase in progress") {
+        return Err(fail("仓库正处于 rebase 过程中，请先完成（git rebase --continue）或中止（git rebase --abort）后再 Amend 更新补丁集。".into()));
+    }
+    if status_text.contains("You are currently cherry-picking") {
+        return Err(fail("仓库正处于 cherry-pick 过程中，请先完成或中止后再 Amend 更新补丁集。".into()));
+    }
+    if status_text.contains("You are currently reverting") {
+        return Err(fail("仓库正处于 revert 过程中，请先完成或中止后再 Amend 更新补丁集。".into()));
+    }
+    if let Ok(out) = git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
+        if out.status == Some(0) {
+            return Err(fail("仓库正处于 merge 过程中，请先完成或中止后再 Amend 更新补丁集。".into()));
+        }
+    }
+    let old_message = head_message(repo).unwrap_or_default();
+    let Some(old_change_id) = change_id_of(&old_message) else {
+        return Err(fail("HEAD 没有 Change-Id：请先用「Amend HEAD 补 Change-Id」补齐，再更新补丁集。".into()));
+    };
+    // Live truth, not the dialog's earlier snapshot: the worktree may have
+    // changed since the confirmation list was rendered.
+    let changes = tracked_changes(repo);
+    if changes.is_empty() {
+        return Err(fail("工作区没有已跟踪文件的改动可并入 HEAD；未跟踪的新文件不会并入，需要时请用「提交并推送 Gerrit…」。".into()));
+    }
+    let file_count = changes.len();
+    if !progress("正在准备临时索引…") {
+        return Err(fail("已取消：没有产生提交。".into()));
+    }
+    let git_dir = match git(repo, &["rev-parse", "--absolute-git-dir"]) {
+        Ok(out) if out.status == Some(0) => stdout_trimmed(&out),
+        _ => return Err(fail("无法读取仓库的 Git 目录。".into())),
+    };
+    let index_path = temp_index_path(repo, &git_dir);
+    let env = ("GIT_INDEX_FILE", index_path.as_str());
+    match git_with(repo, &args(&["read-tree", "HEAD"]), Some(env), None) {
+        Ok(out) if out.status == Some(0) => {}
+        Ok(out) => return Err(fail(format!("播种临时索引失败：{}", first_line(&out.stderr).unwrap_or_default()))),
+        Err(e) => return Err(fail(format!("播种临时索引失败：{e}"))),
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for change in &changes {
+        if !safe_rel(&change.path) {
+            return Err(fail(format!("改动路径不安全，已拒绝 amend：{}", change.path)));
+        }
+        paths.push(change.path.clone());
+        if let Some(old) = &change.old_path {
+            if old != &change.path {
+                if !safe_rel(old) {
+                    return Err(fail(format!("改动路径不安全，已拒绝 amend：{old}")));
+                }
+                paths.push(old.clone());
+            }
+        }
+    }
+    // Chunked staging keeps the command line short and the host budget alive.
+    let total = paths.len();
+    for (i, chunk) in paths.chunks(80).enumerate() {
+        if !progress(&format!("正在并入工作区改动（{}/{} 个路径）…", i * 80, total)) {
+            return Err(fail("已取消：没有产生提交。".into()));
+        }
+        stage_paths(repo, chunk, env)?;
+    }
+    if !progress(&format!("正在 amend HEAD（并入 {file_count} 个文件）…")) {
+        return Err(fail("已取消：没有产生提交。".into()));
+    }
+    let out = git_with(repo, &args(&["commit", "--amend", "--no-edit"]), Some(env), None)
+        .map_err(|e| fail(format!("执行 git commit --amend 失败：{e}")))?;
+    let output = crate::compose_output(&out.stdout, &out.stderr);
+    if out.status != Some(0) {
+        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| "未知原因".into());
+        return Err(CommitFailure { error: format!("amend 失败（Git 或钩子拒绝），HEAD 未变：{reason}"), output });
+    }
+    let new_head = head_commit(repo).map_err(|e| fail(format!("读取新提交失败：{e}")))?;
+    let new_message = head_message(repo).unwrap_or_default();
+    let preserved = change_id_of(&new_message).as_deref() == Some(old_change_id.as_str());
+    // Align the real index for the amended paths so they no longer show as
+    // staged; the working tree itself is never touched.
+    let mut warning = None;
+    let mut reset_args = args(&["--literal-pathspecs", "reset", "-q", "HEAD", "--"]);
+    reset_args.extend(paths.iter().cloned());
+    let detail = match git_with(repo, &reset_args, None, None) {
+        Ok(out) if out.status == Some(0) => String::new(),
+        Ok(out) => crate::compose_output(&out.stdout, &out.stderr),
+        Err(e) => e.to_string(),
+    };
+    if !detail.trim().is_empty() {
+        warning = Some(format!(
+            "已 amend，但同步真实索引失败（{}）。这些文件可能仍显示为已暂存，请执行 git reset 修正。",
+            first_line(&detail).unwrap_or_else(|| "git reset 失败".into())
+        ));
+    }
+    Ok(WorktreeAmendOutcome {
+        short_hash: new_head.chars().take(7).collect(),
+        hash: new_head,
+        old_hash: head,
+        output,
+        warning,
+        file_count,
+        change_id_preserved: preserved,
+    })
+}
 /// What a successful `commit_draft` created.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1173,5 +1368,196 @@ mod tests {
         assert!(result.message.contains("gerrit.createChangeId"), "{}", result.message);
         assert_eq!(result.new_hash.as_deref(), Some("3333333333333333333333333333333333333333"));
         let _ = host;
+    }
+
+    /// Mock git for the worktree-amend flow; HEAD hash/message flip once
+    /// `git commit --amend` has run.
+    struct WorktreeAmendCfg {
+        detached: bool,
+        rebase: bool,
+        merge: bool,
+        head_has_id: bool,
+        no_changes: bool,
+        commit_fails: bool,
+        id_lost: bool,
+        reset_fails: bool,
+    }
+    impl Default for WorktreeAmendCfg {
+        fn default() -> Self {
+            Self { detached: false, rebase: false, merge: false, head_has_id: true, no_changes: false, commit_fails: false, id_lost: false, reset_fails: false }
+        }
+    }
+    fn install_worktree_amend_mock(cfg: WorktreeAmendCfg) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git"]);
+        host.set_project_root(Some("/work/proj"));
+        let amended = Rc::new(RefCell::new(false));
+        let state = amended.clone();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            let done = *state.borrow();
+            if joined.contains("diff HEAD --name-status") {
+                if cfg.no_changes { out(0, "", "") } else { out(0, "M\0src/a.rs\0D\0src/gone.rs\0", "") }
+            } else if joined.contains("commit --amend") {
+                if cfg.commit_fails {
+                    out(1, "", "pre-commit hook failed: lint errors")
+                } else {
+                    *state.borrow_mut() = true;
+                    out(0, "[master 3333333] feat: x\n 2 files changed\n", "")
+                }
+            } else if joined.contains("rev-parse --verify HEAD") {
+                if done { out(0, "3333333333333333333333333333333333333333\n", "") } else { out(0, "1111111111111111111111111111111111111111\n", "") }
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, if cfg.detached { "HEAD\n" } else { "master\n" }, "")
+            } else if joined.ends_with(" status") {
+                if cfg.rebase {
+                    out(0, "interactive rebase in progress; onto 1111111\n", "")
+                } else {
+                    out(0, "On branch master\nChanges not staged for commit:\n  modified: src/a.rs\n", "")
+                }
+            } else if joined.contains("rev-parse --verify --quiet MERGE_HEAD") {
+                out(if cfg.merge { 0 } else { 1 }, "", "")
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.contains(" add ") {
+                out(0, "", "")
+            } else if joined.contains("reset -q HEAD") {
+                if cfg.reset_fails { out(1, "", "fatal: unable to write index") } else { out(0, "", "") }
+            } else if joined.contains("log -1 --format=%B HEAD") {
+                let with_id = if done { cfg.head_has_id && !cfg.id_lost } else { cfg.head_has_id };
+                if with_id { out(0, "feat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n", "") } else { out(0, "feat: x\n", "") }
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+    #[test]
+    fn parses_name_status_z_records() {
+        let text = "M\0src/a.rs\0A\0src/new.rs\0D\0old.rs\0T\0link\0R100\0from.rs\0to.rs\0";
+        let changes = parse_name_status_z(text);
+        assert_eq!(changes.len(), 5);
+        assert_eq!(changes[0], TrackedChange { path: "src/a.rs".into(), old_path: None, status: "modified".into() });
+        assert_eq!(changes[1].status, "added");
+        assert_eq!(changes[2].status, "deleted");
+        assert_eq!(changes[3].status, "type-changed");
+        assert_eq!(changes[4].status, "renamed");
+        assert_eq!(changes[4].old_path.as_deref(), Some("from.rs"));
+        assert_eq!(changes[4].path, "to.rs");
+        assert!(parse_name_status_z("").is_empty());
+    }
+
+    #[test]
+    fn extracts_change_id_value() {
+        assert_eq!(
+            change_id_of("feat\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n").as_deref(),
+            Some("I0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(change_id_of("feat\n"), None);
+        assert_eq!(change_id_of("Change-Id: I123\n"), None);
+    }
+
+    #[test]
+    fn worktree_amend_folds_changes_and_keeps_change_id() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg::default());
+        let outcome = amend_with_worktree("/work/proj", &mut |_| true).expect("amend ok");
+        assert!(outcome.change_id_preserved);
+        assert_eq!(outcome.file_count, 2);
+        assert_eq!(outcome.old_hash, "1111111111111111111111111111111111111111");
+        assert_eq!(outcome.hash, "3333333333333333333333333333333333333333");
+        assert!(outcome.warning.is_none());
+        let runs = host.process_runs();
+        let add = runs.iter().find(|r| r.args.iter().any(|a| a == "add")).expect("git add ran");
+        assert!(add.env.iter().any(|(k, v)| k == "GIT_INDEX_FILE" && v.contains("openidea-gerrit-push-")));
+        assert!(add.args.iter().any(|a| a == "src/a.rs") && add.args.iter().any(|a| a == "src/gone.rs"));
+        let commit = runs.iter().find(|r| r.args.iter().any(|a| a == "--amend")).expect("amend ran");
+        assert!(commit.args.iter().any(|a| a == "--no-edit"));
+        assert!(commit.env.iter().any(|(k, _)| k == "GIT_INDEX_FILE"));
+        // The real index is aligned for the amended paths afterwards.
+        assert!(runs.iter().any(|r| r.args.iter().any(|a| a == "reset") && r.env.is_empty()));
+    }
+
+    #[test]
+    fn worktree_amend_refuses_without_tracked_changes() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { no_changes: true, ..Default::default() });
+        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        assert!(err.error.contains("没有已跟踪文件的改动"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn worktree_amend_refuses_detached_head() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { detached: true, ..Default::default() });
+        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        assert!(err.error.contains("分离头指针"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn worktree_amend_refuses_head_without_change_id() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { head_has_id: false, ..Default::default() });
+        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        assert!(err.error.contains("没有 Change-Id"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn worktree_amend_refuses_during_rebase() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { rebase: true, ..Default::default() });
+        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        assert!(err.error.contains("rebase 过程中"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn worktree_amend_refuses_during_merge() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { merge: true, ..Default::default() });
+        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        assert!(err.error.contains("merge 过程中"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn worktree_amend_reports_hook_rejection() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { commit_fails: true, ..Default::default() });
+        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        assert!(err.error.contains("HEAD 未变"), "{}", err.error);
+        assert!(err.output.contains("pre-commit hook failed"));
+        let _ = host;
+    }
+
+    #[test]
+    fn worktree_amend_flags_lost_change_id() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { id_lost: true, ..Default::default() });
+        let outcome = amend_with_worktree("/work/proj", &mut |_| true).expect("amend ran");
+        assert!(!outcome.change_id_preserved);
+        assert_eq!(outcome.hash, "3333333333333333333333333333333333333333");
+        let _ = host;
+    }
+
+    #[test]
+    fn worktree_amend_warns_when_index_sync_fails() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { reset_fails: true, ..Default::default() });
+        let outcome = amend_with_worktree("/work/proj", &mut |_| true).expect("amend ok");
+        assert!(outcome.warning.as_deref().unwrap_or("").contains("同步真实索引失败"));
+        let _ = host;
+    }
+
+    #[test]
+    fn worktree_amend_stops_when_cancelled() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg::default());
+        let err = amend_with_worktree("/work/proj", &mut |_| false).unwrap_err();
+        assert!(err.error.contains("已取消"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
 }

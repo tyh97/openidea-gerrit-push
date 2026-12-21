@@ -76,6 +76,8 @@
     amending: false,
     amendId: 0,
     amendResult: null,
+    amendConfirm: false,
+    amendPushing: false,
   };
 
   let previewTimer = 0;
@@ -350,6 +352,33 @@
       el.commitsNotice.appendChild(
         noticeNode("warn", "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。")
       );
+      // Amend-and-push: fold the tracked worktree changes into HEAD and send
+      // a new patch set of the same Change (message + Change-Id preserved).
+      if (canAmendPush()) {
+        const row = document.createElement("div");
+        row.className = "amend-row";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn";
+        btn.textContent = s.amendConfirm ? "收起 Amend 确认" : "Amend 并更新补丁集…";
+        btn.disabled = s.pushing;
+        btn.title = "把工作区已跟踪文件的改动并入 HEAD（保留提交信息与 Change-Id），推送新补丁集更新原 Change";
+        btn.addEventListener("click", () => {
+          if (s.pushing) return;
+          s.amendConfirm = !s.amendConfirm;
+          renderCommits();
+          updatePushEnabled();
+        });
+        row.appendChild(btn);
+        if (s.pushing && s.amendPushing) {
+          const busy = document.createElement("span");
+          busy.className = "notice-sub";
+          busy.textContent = "正在 Amend 并推送…";
+          row.appendChild(busy);
+        }
+        el.commitsNotice.appendChild(row);
+        if (s.amendConfirm) el.commitsNotice.appendChild(amendConfirmPanel());
+      }
     }
 
     const idx = includedIndex();
@@ -513,6 +542,99 @@
     });
   }
 
+  function canAmendPush() {
+    const sel = s.sel || {};
+    if (s.mode === "commit" || sel.pushBlocked || sel.fatal || s.fatal || s.loading) return false;
+    const wt = sel.worktree;
+    if (!wt || !wt.total) return false;
+    const head = (sel.commits || [])[0];
+    if (!head || !head.hasChangeId) return false;
+    if (sel.branch === "HEAD") return false;
+    // Amending rewrites HEAD: an older selected tip would push more than agreed.
+    if (s.tip && s.tip !== head.hash) return false;
+    return true;
+  }
+
+  function amendConfirmPanel() {
+    const sel = s.sel || {};
+    const wt = sel.worktree || { files: [], total: 0, untracked: 0, truncated: false };
+    const head = (sel.commits || [])[0] || {};
+    const panel = document.createElement("div");
+    panel.className = "amend-confirm";
+    const title = document.createElement("div");
+    title.className = "notice-title";
+    const dest = s.preview.destination || "refs/for/" + normalizeTargetLabel(el.targetInput.value);
+    title.textContent =
+      "将把 " + wt.total + " 个文件的改动并入 HEAD（" + shortHash(head.hash) + " " + (head.subject || "") +
+      "），保留提交信息与 Change-Id，然后推送到 " + (sel.remote || "origin") + " · " + dest + "。";
+    panel.appendChild(title);
+    const sub = document.createElement("div");
+    sub.className = "notice-sub";
+    sub.textContent = "已暂存与未暂存的已跟踪文件改动都会并入；推送后更新原 Change 的补丁集，不会新建 Change。";
+    panel.appendChild(sub);
+    if (wt.untracked > 0) {
+      const un = document.createElement("div");
+      un.className = "notice-sub";
+      un.textContent = "另有 " + wt.untracked + " 个未跟踪新文件不会并入；需要提交新文件请用「提交并推送 Gerrit…」。";
+      panel.appendChild(un);
+    }
+    const list = document.createElement("div");
+    list.className = "amend-confirm-files";
+    for (const file of wt.files || []) {
+      const row = document.createElement("div");
+      row.className = "pending-file";
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = statusLabel(file.status);
+      const code = document.createElement("code");
+      code.textContent = file.oldPath && file.oldPath !== file.path ? file.oldPath + " → " + file.path : file.path;
+      code.title = code.textContent;
+      row.appendChild(badge);
+      row.appendChild(code);
+      list.appendChild(row);
+    }
+    panel.appendChild(list);
+    if (wt.truncated) {
+      const tr = document.createElement("div");
+      tr.className = "notice-sub";
+      tr.textContent = "文件较多，仅显示前 " + (wt.files || []).length + " 个（共 " + wt.total + " 个），全部都会并入。";
+      panel.appendChild(tr);
+    }
+    const actions = document.createElement("div");
+    actions.className = "amend-confirm-actions";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "btn primary";
+    ok.textContent = "确认 Amend 并推送";
+    ok.disabled = s.pushing;
+    ok.addEventListener("click", doAmendPush);
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn";
+    cancel.textContent = "取消";
+    cancel.disabled = s.pushing;
+    cancel.addEventListener("click", () => {
+      s.amendConfirm = false;
+      renderCommits();
+      updatePushEnabled();
+    });
+    actions.appendChild(ok);
+    actions.appendChild(cancel);
+    panel.appendChild(actions);
+    return panel;
+  }
+
+  function doAmendPush() {
+    if (s.pushing || !canAmendPush()) return;
+    s.pushing = true;
+    s.amendPushing = true;
+    s.amendConfirm = false;
+    s.pushId += 1;
+    renderCommits();
+    updatePushEnabled();
+    send({ op: "amend-push", id: s.pushId, form: collectForm() });
+  }
+
   function updatePreviewUI() {
     const p = s.preview;
     if (p.error) {
@@ -549,7 +671,7 @@
     const commitMode = s.mode === "commit";
     const pending = s.sel && s.sel.pending;
     let disabled = false;
-    if (s.pushing) {
+    if (s.pushing || s.amendConfirm) {
       disabled = true;
     } else if (!s.sel || s.sel.fatal || s.fatal) {
       disabled = true;
@@ -576,14 +698,16 @@
     }
     el.btnPush.disabled = disabled;
     el.btnPush.classList.toggle("busy", s.pushing);
-    if (s.pushing) el.btnPush.textContent = commitMode ? "提交并推送中…" : "推送中…";
+    if (s.pushing) el.btnPush.textContent = s.amendPushing ? "Amend 并推送中…" : commitMode ? "提交并推送中…" : "推送中…";
     else el.btnPush.textContent = commitMode ? "提交并推送 Gerrit" : "推送到 Gerrit";
 
     if (s.fatal || !s.sel) return;
     if (s.pushing) {
-      setStatus(commitMode ? "正在提交并推送到 Gerrit，请稍候…" : "正在推送到 Gerrit，请稍候…", "");
+      setStatus(s.amendPushing ? "正在 Amend 并推送到 Gerrit，请稍候…" : commitMode ? "正在提交并推送到 Gerrit，请稍候…" : "正在推送到 Gerrit，请稍候…", "");
     } else if (s.loading) {
       setStatus("正在读取仓库信息…", "");
+    } else if (s.amendConfirm) {
+      setStatus("请核对要并入 HEAD 的文件清单，确认后推送新补丁集", "");
     } else if (s.sel.pushBlocked) {
       setStatus(s.sel.pushBlocked, "error");
     } else if (commitMode && pending && pending.warning) {
@@ -659,6 +783,8 @@
       command: msg.command || "",
       error: msg.error || "",
     };
+    // Keep an open amend confirmation in sync with the edited target/reviewers.
+    if (s.amendConfirm) renderCommits();
     updatePreviewUI();
     updatePushEnabled();
   }
@@ -690,6 +816,8 @@
     s.lastResultCommitted = false;
     s.amending = false;
     s.amendResult = null;
+    s.amendConfirm = false;
+    s.amendPushing = false;
     s.amendId += 1;
     // Invalidate any refresh still in flight so its state cannot replace init.
     s.activeRefreshId = -1;
@@ -793,6 +921,8 @@
     s.allowMissing = false;
     s.amending = false;
     s.amendResult = null;
+    s.amendConfirm = false;
+    s.amendPushing = false;
     s.preview = { destination: "", command: "", error: "" };
     s.previewPending = true;
 
@@ -869,8 +999,10 @@
     el.resultView.classList.toggle("fail", !msg.ok);
     el.resultIcon.textContent = msg.ok ? "✓" : "✕";
     el.resultTitle.textContent = msg.ok
-      ? (msg.committed ? "提交并推送成功" : "推送成功")
-      : (msg.committed ? "已提交，推送失败" : s.mode === "commit" ? "提交失败" : "推送失败");
+      ? (msg.amended ? "Amend 并推送成功" : msg.committed ? "提交并推送成功" : "推送成功")
+      : (msg.amended
+          ? (msg.committed ? "已 Amend，推送失败" : "Amend 失败")
+          : (msg.committed ? "已提交，推送失败" : s.mode === "commit" ? "提交失败" : "推送失败"));
     const duration = formatDuration(msg.durationMs);
     el.resultSubtitle.textContent = msg.ok
       ? (msg.summary || "推送完成") + (duration ? " · 用时 " + duration : "")
@@ -895,7 +1027,7 @@
       el.resultLinks.appendChild(row);
     }
     setStatus(
-      msg.ok ? (msg.committed ? "提交并推送成功" : "推送成功") : (msg.error || "推送失败"),
+      msg.ok ? (msg.amended ? "Amend 并推送成功" : msg.committed ? "提交并推送成功" : "推送成功") : (msg.error || "推送失败"),
       msg.ok ? "ok" : "error"
     );
     el.resultView.scrollTop = 0;
@@ -904,6 +1036,7 @@
   function onPushResult(msg) {
     if (msg.id !== s.pushId) return;
     s.pushing = false;
+    s.amendPushing = false;
     showResult(msg);
   }
 

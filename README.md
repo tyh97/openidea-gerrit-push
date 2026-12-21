@@ -11,6 +11,7 @@
 ## 功能
 
 - **一步提交并推送（0.2.0+）**：在提交工具窗口 / 提交对话框的消息上方工具栏点「提交并推送 Gerrit…」，确认弹窗里的待提交改动与提交信息后，先执行 `git commit`（运行 Git 钩子，Gerrit 的 `commit-msg` 钩子会生成 Change-Id），再连同当前分支已有但未推送的提交一起推送到 `refs/for/<当前分支>`。支持只勾选部分文件 / 部分代码块与 Amend（含仅改提交信息）。
+- **Amend 并更新补丁集**：评审打回后，在推送窗口点「Amend 并更新补丁集…」，确认面板列出将并入的文件，一键把工作区已跟踪文件的改动（含已暂存）并入 HEAD，保留提交信息与 Change-Id，随后推送新补丁集更新原 Change；未跟踪的新文件不会并入。
 - **自动组装 `refs/for/…`**：默认目标分支**跟随当前分支**（当前在 `feature-6.7` 时生成 `refs/for/feature-6.7`，在 `master` 时生成 `refs/for/master`），可手动修改；detached HEAD 时回退到 `master`。自动附带 `%r=…,cc=…,topic=…,hashtag=…,wip|ready` 等 Gerrit push options。
 - **提交列表**：按 `<remote>/<目标分支>..HEAD` 列出待推送提交（最多 100 个）；可按“推送到哪个提交”只推前面一部分（所选提交及其更早提交）。
 - **Change-Id 检查**：逐条标注是否带 `Change-Id` 页脚；缺少时给出 `commit-msg` 钩子安装命令，并要求勾选确认才允许继续推送。
@@ -70,6 +71,22 @@
 - 菜单 **Tools › 推送到 Gerrit…**；
 - Find Action（`Ctrl+Shift+A`）搜索 `Gerrit Push`；
 - 快捷键 `Ctrl+Alt+Shift+G`（macOS 为 `Meta+Alt+Shift+G`，可在 Keymap 中修改）。
+
+### Amend 并更新补丁集（评审打回后）
+
+Change 已在 Gerrit 上、评审意见要求修改时，不必再走「改代码 → 暂存 → 原生 Amend 提交 → 推送」四步：
+
+1. 在工作区改好代码（不需要手动暂存），打开「推送到 Gerrit…」窗口。
+2. 「工作区有 N 项未提交的改动」提示下会出现 **Amend 并更新补丁集…** 按钮（条件：最新提交带 Change-Id、非 detached HEAD、「推送至此」选在最新提交）。点击后展开确认面板，列出将并入 HEAD 的文件清单与目标 ref。
+3. 点 **确认 Amend 并推送**：插件用 HEAD 播种的临时索引执行 `git commit --amend --no-edit`，把已跟踪文件的改动（已暂存 + 未暂存）并入 HEAD，提交信息与 Change-Id 保持不变（Git 钩子照常运行），随后推送到 `refs/for/<目标分支>`——Gerrit 上是原 Change 的新补丁集，不会新建 Change。
+4. 结果页显示「Amend 并推送成功」与 Change 链接； amend 成功但推送失败时显示「已 Amend，推送失败」，可点 **继续推送** 调整后重试，不会重复 amend。
+
+说明与守卫：
+
+- 未跟踪的新文件不会并入（确认面板会提示数量）；需要提交新文件请用「提交并推送 Gerrit…」。
+- detached HEAD、merge / cherry-pick / rebase / revert 进行中、HEAD 没有 Change-Id、工作区没有已跟踪改动时拒绝执行并给出原因；HEAD 缺 Change-Id 时先用「Amend HEAD 补 Change-Id」。
+- amend 后若提交信息的 Change-Id 丢失或变化（钩子非官方版本等），不会执行推送并明确报错，避免误建新 Change。
+- 真实索引在 amend 后按并入的路径同步（`git reset -q HEAD -- <paths>`），工作区文件本身不被改动；同步失败会在结果中提示。
 
 ### 把按钮固定到顶部工具栏左侧（可选）
 
@@ -134,6 +151,7 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 
 - **Change-Id 依赖 `commit-msg` 钩子**：「提交并推送 Gerrit」会用系统 `git commit` 执行仓库钩子，装了 Gerrit 的 `commit-msg` 钩子时自动生成 Change-Id；未安装则不生成，推送会因缺少 Change-Id 被拒绝。「推送到 Gerrit…」只检查并给出钩子安装提示；已有提交可在安装钩子后执行 `git commit --amend --no-edit` 补齐。
 - **一步提交并推送不经过 IDE 的提交流程**：不会运行 IDE 的提交前检查（静态分析 / TODO / 插件 `commitChecks`），也不套用提交选项里的作者 / 日期 / Sign-off / “运行 Git 钩子”开关；提交使用系统 Git 身份（`user.name` / `user.email`），始终运行 Git 钩子。只支持单仓库提交；跨仓库改动请用原生提交后再推送。
+- **Amend 并更新补丁集只处理 HEAD 与已跟踪文件**：只 amend 最新提交（更早的提交需要 rebase）；未跟踪新文件不并入；不经过 IDE 的提交前检查，Git 钩子照常运行；「推送至此」选在更早提交时不提供该按钮。
 - **无法替换 / 内嵌原生「提交并推送…」**：OpenIDEA 插件 API 没有提交按钮行的贡献点，也不能覆盖原生动作或把 Gerrit 目标塞进原生「提交并推送…」对话框；本插件通过官方 `commit.message` 入口在提交窗口消息上方提供图标按钮，并自带弹窗完成提交 + 推送。
 - **目标分支建议列表来自本地 remote-tracking refs**（如 `refs/remotes/origin/*`）；远端新分支未 `git fetch` 时可直接手动输入分支名。
 - **单次推送约 60 秒上限**：插件在宿主 `task` 内执行 `git push`（宿主对带 task 的调用给 60 秒预算）；特别大的仓库或很慢的网络可能超时。
@@ -198,6 +216,7 @@ pwsh scripts/release.ps1
 | 页面 → 插件 | `commit-push` | 一步提交并推送：按提交窗口 draft 执行 `git commit`，再 `git push` 到 Gerrit（`state.pending` 存在时可用） |
 | 页面 → 插件 | `amend-head` | 一键 amend HEAD 补 Change-Id（`repo` 指定仓库；需已装 commit-msg 钩子；暂存区改动不受影响） |
 | 插件 → 页面 | `amend-result` | `ok`、`message`、`output`、`oldHash`、`newHash`；成功后页面刷新提交列表，提交模式下同步更新 HEAD 守卫 |
+| 页面 → 插件 | `amend-push` | Amend 并更新补丁集：把工作区已跟踪改动并入 HEAD（保留提交信息与 Change-Id），再 `git push` 到 Gerrit；结果 `committed: true, amended: true` |
 | 页面 → 插件 | `copy` | 把文本写入系统剪贴板（由插件调用宿主 `clipboard` 能力） |
 | 插件 → 页面 | `copied` | 复制结果（`ok` / `error`），页面据此提示成功或“请允许 clipboard 权限” |
 | 插件 → 页面 | `push-result`（提交模式） | 额外包含 `committed`、`commitHash`；提交成功但推送失败时 `committed: true, ok: false` |
