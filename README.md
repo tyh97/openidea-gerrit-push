@@ -23,7 +23,7 @@
 
 ## 环境要求
 
-- OpenIDEA 0.1.61 或更新版本（插件 API `^1.24`；窗口使用 `contributes.dialogs`，页面通过 `window.openidea` 与插件通信）。
+- OpenIDEA 0.1.62 或更新版本（插件 API `^1.25`；窗口使用 `contributes.dialogs`，页面通过 `window.openidea` 与插件通信）。
 - 本机可执行 `git`（插件通过 `process:git` 调用系统 git），且本机 git 已具备推送 Gerrit 的凭据（SSH Key / credential helper）。
 - 目标仓库的 Gerrit 允许通过 `refs/for/<branch>` 推送评审；推送账户需要有对应权限。
 
@@ -32,7 +32,7 @@
 `dist/plugin.wasm` 已随仓库构建好，可直接安装：
 
 1. 打开 **Settings › Plugins**。
-2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/tyh97.gerrit-push-0.2.8.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
+2. 齿轮菜单 › **Install Plugin from Package File…** 选择 `dist/tyh97.gerrit-push-0.2.9.oiplugin`；或 **Install Plugin from Disk…** 选择 `openidea-gerrit-push` 文件夹（含 `plugin.toml` 与 `dist/plugin.wasm`）。
 3. 在权限弹窗中允许：`project.read`、`vcs.read`、`process:git`、`storage`，以及可选的 `clipboard`（复制按钮使用）。
 4. 若通过 `openidea-plugin link` 链接开发，则把本文件夹加入 `links.json` 后在 **Settings › Plugins** 中 **Review Permissions…** 允许即可。
 
@@ -56,7 +56,7 @@
 - 一次只能提交并推送一个仓库的改动；提交窗口里跨多个仓库的勾选会提示改用原生提交后再推送。
 - **不经过 IDE 的提交前检查与提交选项**：静态分析 / TODO 检查、插件 `commitChecks`，以及作者 / 日期 / Sign-off / “运行 Git 钩子”开关不会套用；请以 Git 身份配置（`user.name` / `user.email`）和 Git 钩子为准。提交成功后 IDE 提交窗口里的提交信息可能仍需手动清空。
 - 这一步的入口由 OpenIDEA 插件 API 决定：原生「提交并推送…」按钮行与原生对话框**不能**由插件改写或在旁边加按钮，也没有可覆盖原生按钮/动作的 API；`commit.message` 是官方给提交窗口提供的插件入口。
-- **为什么没有直接调用原生「提交」按钮**：OpenIDEA 的 IDE action 里没有“只提交不推送”的动作——`vcs.commit` 只负责打开提交窗口，`vcs.commitAndPush` 在原生提交后会继续走原生 push（弹原生推送窗或直接推 upstream），插件无法拦截或取消后续 push；API 1.24 也没有新增可覆盖按钮/对话框的接口。因此一步流程由插件自己执行 `git commit`；如果需要 IDE 的提交前检查，请先用原生「提交」再点「推送到 Gerrit…」。
+- **为什么没有直接调用原生「提交」按钮**：OpenIDEA 的 IDE action 里没有“只提交不推送”的动作——`vcs.commit` 只负责打开提交窗口，`vcs.commitAndPush` 在原生提交后会继续走原生 push（弹原生推送窗或直接推 upstream），插件无法拦截或取消后续 push；API 1.25 也没有新增可覆盖按钮/对话框的接口。因此一步流程由插件自己执行 `git commit`；如果需要 IDE 的提交前检查，请先用原生「提交」再点「推送到 Gerrit…」。
 
 ### 推送已有提交
 
@@ -143,7 +143,7 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 
 ```text
 openidea-gerrit-push/
-├─ plugin.toml                 插件清单（id: tyh97.gerrit-push，API ^1.24）
+├─ plugin.toml                 插件清单（id: tyh97.gerrit-push，API ^1.25）
 ├─ Cargo.toml
 ├─ src/lib.rs                  插件入口、对话框消息协议、状态构建、推送与结果处理
 ├─ src/gerrit.rs               refs/for 组装、参数校验、转义（纯逻辑 + 单测）
@@ -152,7 +152,7 @@ openidea-gerrit-push/
 ├─ web/index.html              推送窗口页面
 ├─ web/app.js                  窗口交互（无构建工具、无外部依赖）
 ├─ web/styles.css              跟随 IDE 主题的样式
-├─ vendor/openidea-plugin/     OpenIDEA Rust SDK v0.1.61（API 1.24，随仓库 vendored，含 WIT）
+├─ vendor/openidea-plugin/     OpenIDEA Rust SDK v0.1.62（API 1.25，随仓库 vendored，含 WIT）
 └─ dist/plugin.wasm            构建产物
 ```
 
@@ -170,7 +170,9 @@ pwsh scripts/release.ps1
 - 本目录是一个独立的 Git 仓库（`git init` 于 `openidea-gerrit-push/`，与上层 `openIdea-plugins` 仓库相互独立）。
 - 脚本只负责构建与打包：校验 `plugin.toml` 与 `Cargo.toml` 的 `version` 一致后构建 wasm、生成 `dist/tyh97.gerrit-push-<version>.oiplugin`，**不会修改版本号、也不会自动 git 提交**。升版本与发布提交由你手动掌握：同步改两处 `version` → 重跑 `pwsh scripts/release.ps1` → 需要时自行 `git add` / `git commit`。
 
-仓库里 vendored 的 SDK 来自 `l0ng-ai/openidea` 标签 `v0.1.61`（`sdk/rust/openidea-plugin` 与 `wit/`），离线即可构建；升级时替换 `vendor/openidea-plugin` 并同步调整 `plugin.toml` 的 `engines.openidea`。
+仓库里 vendored 的 SDK 来自 `l0ng-ai/openidea` 标签 `v0.1.62`（`sdk/rust/openidea-plugin` 与 `wit/`），离线即可构建；升级时替换 `vendor/openidea-plugin` 并同步调整 `plugin.toml` 的 `engines.openidea`。
+
+> 2026-12-21：内置 SDK 已升级到 `v0.1.62`（插件 API 1.25），功能不变；`cargo test` 29 项通过，`pwsh scripts/release.ps1` 打包 `dist/tyh97.gerrit-push-0.2.9.oiplugin`。
 
 若已安装 `openidea-plugin` CLI，也可以 `openidea-plugin build` / `openidea-plugin link` / `openidea-plugin check`。
 
