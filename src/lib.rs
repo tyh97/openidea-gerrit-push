@@ -9,7 +9,8 @@ use gerrit::PushForm;
 use git::{CommitInfo, RemoteInfo};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    CommitDraft, Context, Error, Event, EventKind, Invocation, LogLevel, Plugin, StatusItem, host, register_plugin,
+    CommitDraft, Context, Error, Event, EventKind, Invocation, LogLevel, NotificationAction, NotificationLevel, Plugin,
+    StatusItem, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +25,8 @@ const STATUS_DEBOUNCE_MS: u32 = 600;
 /// Per-window safety net: keeps the count fresh even if no event arrives.
 const STATUS_POLL_TIMER: &str = "gerrit-status-poll";
 const STATUS_POLL_MS: u32 = 60_000;
+/// Notification buttons open at most this many Change tabs at once.
+const OPEN_LINKS_LIMIT: usize = 10;
 
 /// One project's computed status bar item plus the facts behind it.
 struct ComputedStatus {
@@ -592,6 +595,7 @@ impl GerritPush {
                 if let Ok(v) = serde_json::to_value(&resp) {
                     post(v);
                 }
+                notify_push_result(&resp);
             }
             "commit-push" => {
                 let req: PushReq = serde_json::from_value(value).unwrap_or_default();
@@ -599,6 +603,7 @@ impl GerritPush {
                 if let Ok(v) = serde_json::to_value(&resp) {
                     post(v);
                 }
+                notify_push_result(&resp);
             }
             "copy" => {
                 // The page cannot reach the system clipboard from its sandboxed
@@ -968,6 +973,43 @@ fn failed_result(
     }
 }
 
+/// Tell the user the push landed even after the dialog closes: a success
+/// notification carries the Change links as buttons. Failures stay in the
+/// dialog, which is still open showing the error and the raw output.
+fn notify_push_result(result: &PushResult) {
+    if !result.ok {
+        return;
+    }
+    if result.links.is_empty() {
+        host::notify(NotificationLevel::Info, "Gerrit 推送完成", &result.summary);
+        return;
+    }
+    let open_label = match result.links.len() {
+        1 => "打开 Change".to_string(),
+        n if n <= OPEN_LINKS_LIMIT => format!("打开全部 {n} 个 Change"),
+        n => format!("打开前 {OPEN_LINKS_LIMIT} 个 Change（共 {n} 个）"),
+    };
+    let copy_label = if result.links.len() == 1 { "复制链接" } else { "复制全部链接" };
+    let open_arg = result.links.iter().take(OPEN_LINKS_LIMIT).map(String::as_str).collect::<Vec<_>>().join("\n");
+    let actions = [
+        NotificationAction::new(open_label, "open-change").argument(open_arg),
+        NotificationAction::new(copy_label, "copy-change-link").argument(result.links.join("\n")),
+    ];
+    if let Err(e) = host::notify_with_actions(NotificationLevel::Info, "Gerrit 推送成功", &result.summary, &actions) {
+        host::log(LogLevel::Warn, &format!("推送成功通知发送失败：{e}"));
+    }
+}
+
+/// The http(s) links a notification button passed, one per line.
+fn change_links_from_arg(arg: Option<&str>) -> Vec<String> {
+    arg.unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("https://") || l.starts_with("http://"))
+        .map(str::to_string)
+        .collect()
+}
+
 fn preview_response(req: &PreviewReq) -> PreviewResponse {
     let form = &req.form;
     let fail = |message: String| PreviewResponse {
@@ -1264,7 +1306,7 @@ impl Plugin for GerritPush {
         }
     }
 
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "open-push" => {
                 if ctx.project().is_none() {
@@ -1344,6 +1386,38 @@ impl Plugin for GerritPush {
                 self.pending = Some(draft);
                 host::reveal_view(VIEW)?;
                 let _ = host::post_view_message(VIEW, "{\"op\":\"reload\"}");
+                Ok(None)
+            }
+            "open-change" => {
+                let links = change_links_from_arg(arg);
+                if links.is_empty() {
+                    return Err(Error::Failed("没有可打开的 Change 链接：请先推送到 Gerrit。".into()));
+                }
+                let mut opened = 0usize;
+                for link in links.iter().take(OPEN_LINKS_LIMIT) {
+                    match host::open_url(link) {
+                        Ok(()) => opened += 1,
+                        Err(e) => host::log(LogLevel::Warn, &format!("打开 {link} 失败：{e}")),
+                    }
+                }
+                if opened == 0 {
+                    return Err(Error::Failed("打开 Change 链接失败，请查看 IDE 日志。".into()));
+                }
+                if links.len() > OPEN_LINKS_LIMIT {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Gerrit Change",
+                        &format!("已打开前 {OPEN_LINKS_LIMIT} 个 Change，其余 {} 个请在推送窗口复制。", links.len() - OPEN_LINKS_LIMIT),
+                    );
+                }
+                Ok(None)
+            }
+            "copy-change-link" => {
+                let Some(text) = arg.map(str::trim).filter(|t| !t.is_empty()) else {
+                    return Err(Error::Failed("没有可复制的 Change 链接：请先推送到 Gerrit。".into()));
+                };
+                host::copy_to_clipboard(text)
+                    .map_err(|e| Error::Failed(format!("复制失败（{e}）：请在 Settings › Plugins 允许 clipboard 权限。")))?;
                 Ok(None)
             }
             other => Err(Error::NotFound(format!("unknown command {other}"))),
@@ -1606,6 +1680,80 @@ mod tests {
         }
     }
 
+    const PUSH_MSG: &str = r#"{"op":"push","id":31,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#;
+
+    /// Mock git for the push dialog: `status`/`push_stderr` are the push answer.
+    fn install_push_mock(status: i32, push_stderr: &str) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "clipboard"]);
+        host.set_project_root(Some("/work/proj"));
+        let push_stderr = push_stderr.to_string();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |st: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(st), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains(" push ") {
+                out(status, "", &push_stderr)
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+    /// Mock git for one-step commit-and-push; `commit_stdin` captures the
+    /// message handed to `git commit -F -` when present.
+    fn install_commit_push_mock(
+        commit_stdin: Option<std::rc::Rc<std::cell::RefCell<String>>>,
+    ) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:git", "storage", "vcs.read", "clipboard"]);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", move |args, stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("remote -v") {
+                out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("rev-parse --verify --quiet HEAD") {
+                out(0, "1111111111111111111111111111111111111111\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.contains("apply --cached") {
+                out(0, "", "")
+            } else if joined.contains(" commit ") {
+                if let (Some(text), Some(capture)) = (stdin, commit_stdin.as_ref()) {
+                    *capture.borrow_mut() = text.to_string();
+                }
+                out(0, "[master 2222222] feat: test\n 1 file changed, 1 insertion(+), 1 deletion(-)\n", "")
+            } else if joined.contains("reset -q HEAD") {
+                out(0, "", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(0, "2222222222222222222222222222222222222222\n", "")
+            } else if joined.contains(" push ") {
+                out(0, "", "To ssh://u@gerrit.example.com:29418/team/proj.git\n * [new branch] HEAD -> refs/for/master\nremote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\n")
+            } else {
+                out(1, "", "unexpected git call: ")
+            }
+        });
+        host
+    }
+
     #[test]
     fn pending_view_summarizes_the_commit_window_draft() {
         let draft = CommitDraft {
@@ -1626,47 +1774,11 @@ mod tests {
 
     #[test]
     fn commit_push_commits_the_draft_then_pushes_to_gerrit() {
-        use openidea_plugin::ProcessOutput;
-        use openidea_plugin::mock::MockHost;
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
-        host.set_project_root(Some("/work/proj"));
         let commit_stdin = Rc::new(RefCell::new(String::new()));
-        let capture = commit_stdin.clone();
-        host.on_process("git", move |args, stdin| {
-            let joined = args.join(" ");
-            let out = |status: i32, stdout: &str, stderr: &str| {
-                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
-            };
-            if joined.contains("rev-parse --show-toplevel") {
-                out(0, "/work/proj\n", "")
-            } else if joined.contains("remote -v") {
-                out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
-            } else if joined.contains("rev-parse --absolute-git-dir") {
-                out(0, "/work/proj/.git\n", "")
-            } else if joined.contains("rev-parse --verify --quiet HEAD") {
-                out(0, "1111111111111111111111111111111111111111\n", "")
-            } else if joined.contains("read-tree HEAD") {
-                out(0, "", "")
-            } else if joined.contains("apply --cached") {
-                out(0, "", "")
-            } else if joined.contains(" commit ") {
-                if let Some(text) = stdin {
-                    *capture.borrow_mut() = text.to_string();
-                }
-                out(0, "[master 2222222] feat: test\n 1 file changed, 1 insertion(+), 1 deletion(-)\n", "")
-            } else if joined.contains("reset -q HEAD") {
-                out(0, "", "")
-            } else if joined.contains("rev-parse --verify HEAD") {
-                out(0, "2222222222222222222222222222222222222222\n", "")
-            } else if joined.contains(" push ") {
-                out(0, "", "To ssh://u@gerrit.example.com:29418/team/proj.git\n * [new branch] HEAD -> refs/for/master\nremote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\n")
-            } else {
-                out(1, "", "unexpected git call: ")
-            }
-        });
+        let host = install_commit_push_mock(Some(commit_stdin.clone()));
 
         let draft = CommitDraft {
             revision: 9,
@@ -1957,5 +2069,112 @@ mod tests {
         assert!(result.error.unwrap_or_default().contains("非 Gerrit"));
         // Refused before any git push ran.
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")));
+    }
+
+    #[test]
+    fn push_success_notification_opens_and_copies_links() {
+        let host = install_push_mock(
+            0,
+            "To ssh://u@gerrit.example.com:29418/team/proj.git\n * [new branch] HEAD -> refs/for/master\nremote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\n",
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PUSH_MSG, &host.invocation());
+        let sent = host.notifications_with_actions();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].notification.title, "Gerrit 推送成功");
+        assert!(sent[0].notification.body.contains("1 个 Change"));
+        assert_eq!(sent[0].actions.len(), 2);
+        assert_eq!(sent[0].actions[0].label, "打开 Change");
+        assert_eq!(sent[0].actions[0].command, "open-change");
+        let link = "https://gerrit.example.com/c/team/proj/+/12345";
+        assert_eq!(sent[0].actions[0].argument.as_deref(), Some(link));
+        assert_eq!(sent[0].actions[1].command, "copy-change-link");
+        assert_eq!(sent[0].actions[1].argument.as_deref(), Some(link));
+        // Clicking the buttons runs the declared commands with the link argument.
+        plugin.run_command("open-change", &host.invocation(), Some(link)).unwrap();
+        assert_eq!(host.opened_urls(), vec![link.to_string()]);
+        plugin.run_command("copy-change-link", &host.invocation(), Some(link)).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(link));
+    }
+
+    #[test]
+    fn push_notification_lists_all_changes() {
+        let host = install_push_mock(
+            0,
+            "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/12345 Fix foo [NEW]\nremote:   https://gerrit.example.com/c/team/proj/+/12346 Fix bar [NEW]\n",
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PUSH_MSG, &host.invocation());
+        let sent = host.notifications_with_actions();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].actions[0].label, "打开全部 2 个 Change");
+        assert_eq!(sent[0].actions[1].label, "复制全部链接");
+        let both = "https://gerrit.example.com/c/team/proj/+/12345\nhttps://gerrit.example.com/c/team/proj/+/12346";
+        assert_eq!(sent[0].actions[0].argument.as_deref(), Some(both));
+        plugin.run_command("open-change", &host.invocation(), Some(both)).unwrap();
+        assert_eq!(host.opened_urls().len(), 2);
+    }
+
+    #[test]
+    fn failed_push_does_not_notify() {
+        let host = install_push_mock(1, "! [remote rejected] HEAD -> refs/for/master (missing Change-Id in message footer)");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PUSH_MSG, &host.invocation());
+        assert!(host.notifications().is_empty());
+        assert!(host.notifications_with_actions().is_empty());
+    }
+
+    #[test]
+    fn push_without_links_notifies_plainly() {
+        let host = install_push_mock(0, "To ssh://u@gerrit.example.com:29418/team/proj.git\n * [new branch] HEAD -> refs/for/master");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PUSH_MSG, &host.invocation());
+        let plain = host.notifications();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].title, "Gerrit 推送完成");
+        assert!(host.notifications_with_actions().is_empty());
+    }
+
+    #[test]
+    fn open_change_command_caps_and_validates_links() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "clipboard"]);
+        let mut plugin = GerritPush::default();
+        let links: Vec<String> = (1..=12).map(|i| format!("https://gerrit.example.com/c/team/proj/+/{i}")).collect();
+        plugin.run_command("open-change", &host.invocation(), Some(&links.join("\n"))).unwrap();
+        assert_eq!(host.opened_urls(), links[..10].to_vec());
+        // More than the tab limit: the rest are reported, not silently dropped.
+        assert!(host.notifications().iter().any(|n| n.body.contains("已打开前 10 个")));
+        assert!(plugin.run_command("open-change", &host.invocation(), None).is_err());
+        assert!(plugin.run_command("open-change", &host.invocation(), Some("javascript:alert(1)")).is_err());
+        assert!(plugin.run_command("copy-change-link", &host.invocation(), None).is_err());
+        plugin.run_command("copy-change-link", &host.invocation(), Some("https://gerrit.example.com/c/team/proj/+/1")).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some("https://gerrit.example.com/c/team/proj/+/1"));
+    }
+
+    #[test]
+    fn commit_push_success_notifies_with_change_link() {
+        let host = install_commit_push_mock(None);
+        let draft = CommitDraft {
+            revision: 9,
+            message: "feat: test".into(),
+            amend: false,
+            changes: vec![sample_change()],
+        };
+        host.set_commit_draft(Some(draft.clone()));
+        let mut plugin = GerritPush { prefs: None, pending: Some(draft), pending_head: None, ..Default::default() };
+        plugin.handle_message(
+            r#"{"op":"commit-push","id":32,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#,
+            &host.invocation(),
+        );
+        let sent = host.notifications_with_actions();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].notification.body.contains("已提交 2222222"));
+        assert_eq!(sent[0].actions[0].command, "open-change");
+        assert_eq!(
+            sent[0].actions[0].argument.as_deref(),
+            Some("https://gerrit.example.com/c/team/proj/+/12345")
+        );
     }
 }
