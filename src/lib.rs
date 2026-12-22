@@ -402,6 +402,15 @@ impl GerritPush {
     }
 
     fn update_status_item(&mut self, ctx: &Invocation) {
+        // A status refresh runs inside an event call's 5 s wall-clock budget.
+        // While a Python project's language servers start (measured 6.9 s for
+        // basedpyright), a git spawn that normally takes ~0.1 s can take 1.5 s
+        // or more — and a single one over 5 s makes the host kill the plugin
+        // instance ("events: timed out after 5s"). begin_task grants this call
+        // the 60 s background budget; drop it at once so no task/progress bar
+        // stays in the status bar.
+        let task = host::begin_task("Gerrit 状态刷新", false);
+        drop(task);
         self.refresh_status(ctx.project(), true);
     }
 
@@ -2341,8 +2350,13 @@ mod tests {
         assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 1");
         // The window-context refresh arms the per-window safety-net poll.
         assert_eq!(host.timers().get("gerrit-status-poll"), Some(&60_000));
-        // Status refreshes must not open a host task (status-bar progress bar).
-       assert!(host.tasks().is_empty(), "{:?}", host.tasks());
+        // A status refresh borrows the 60 s budget via a task (dropped at once:
+        // ended, no progress reported), so a busy machine cannot kill it at 5 s.
+        let tasks = host.tasks();
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0].title, "Gerrit 状态刷新");
+        assert!(tasks[0].ended, "{tasks:?}");
+        assert!(tasks[0].reports.is_empty(), "{tasks:?}");
    }
 
     #[test]
