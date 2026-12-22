@@ -13,6 +13,7 @@ use openidea_plugin::{
     StatusItem, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VIEW: &str = "push";
@@ -222,6 +223,12 @@ struct GerritPush {
     /// windowless refresh (activation) must not paint project-specific values
     /// into the global item shared by every window.
     status_window_context: bool,
+    /// Project roots whose window status item has been painted once. The
+    /// caret is only an initialization signal: after a window has its count,
+    /// ordinary cursor movement must not keep re-running git reads. Keyed by
+    /// project root because the invocation carries no window id; two windows
+    /// of one project share the same count anyway.
+    initialized_roots: HashSet<String>,
 }
 
 fn now_ms() -> u64 {
@@ -261,6 +268,18 @@ fn post(payload: serde_json::Value) {
     if let Ok(text) = serde_json::to_string(&payload) {
         let _ = host::post_view_message(VIEW, &text);
     }
+}
+
+/// The calling window's project root key (`None` for windowless calls).
+fn invocation_window_key(ctx: &Invocation) -> Option<String> {
+    project_window_key(ctx.project().as_ref())
+}
+
+/// A project's root key, empty roots filtered out.
+fn project_window_key(project: Option<&openidea_plugin::Project>) -> Option<String> {
+    let root = project?.root().ok()?;
+    let key = root_key(&root);
+    (!key.is_empty()).then_some(key)
 }
 
 impl GerritPush {
@@ -326,15 +345,20 @@ impl GerritPush {
         let Some(project) = project else {
             return ComputedStatus { item: plain_item("打开项目后显示未推送提交数；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
         };
-        // No host task here: a task paints a progress bar in the status bar on
-        // every refresh, which looks like background network activity. These
-        // are a few fast local git reads, well inside the default call budget;
-        // only push/commit/dialog builds (slow, user-initiated) open tasks.
+        // update_status_item borrows the 60 s call budget with a task it drops
+        // at once, so here we only do local reads on host-cached data.
+        // The host's mapped roots are already cached: no git rev-parse
+        // --show-toplevel spawn per refresh (it was 110-260 ms even when
+        // idle and seconds while language servers start).
         let root = project.root().unwrap_or_default();
-        let repos = discover_repos(&project, &root);
+        let repos = status_repos(&project, &root);
         let Some(repo) = self.status_repo(&repos) else {
             return ComputedStatus { item: plain_item("未在当前项目中找到 Git 仓库；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
         };
+        // vcs_repository_at answers branch/upstream/ahead with one in-process
+        // gix call. Its remotes are fetch URLs only (no pushurl), so keep
+        // git::remotes for the exact old URL/push-url behavior.
+        let info = project.vcs_repository_at(&repo).ok().flatten();
         let remotes = git::remotes(&repo).unwrap_or_default();
         if remotes.is_empty() {
             return ComputedStatus { item: plain_item("该仓库没有配置 Git 远端；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
@@ -352,10 +376,19 @@ impl GerritPush {
         if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url) {
             return ComputedStatus { item: blocked_item(&reason), ahead: None, blocked: true };
         }
-        let branch = git::current_branch(&repo).unwrap_or_else(|_| "HEAD".into());
+        let branch = match &info {
+            Some(info) => info.branch.clone().unwrap_or_else(|| "HEAD".into()),
+            None => git::current_branch(&repo).unwrap_or_else(|_| "HEAD".into()),
+        };
         let target = choose_target("", &branch);
-        let base = git::base_commit(&repo, &remote, &target);
-        let ahead = base.as_deref().and_then(|b| git::ahead_count(&repo, Some(b)));
+        let upstream = format!("{remote}/{target}");
+        let ahead = match &info {
+            Some(info) if info.upstream.as_deref() == Some(upstream.as_str()) => Some(info.ahead),
+            _ => {
+                let base = git::base_commit(&repo, &remote, &target);
+                base.as_deref().and_then(|b| git::ahead_count(&repo, Some(b)))
+            }
+        };
         ComputedStatus {
             item: status_item_for(&repo, repos.len() > 1, &branch, &remote, &target, ahead),
             ahead,
@@ -368,8 +401,14 @@ impl GerritPush {
     /// no focus/vcs events; the chain dies with the window.
     fn refresh_status(&mut self, project: Option<openidea_plugin::Project>, window_context: bool) {
         self.status_window_context = window_context;
+        let window_key = project_window_key(project.as_ref());
         let computed = self.compute_status(project);
         if window_context {
+            // This window now has its own item: the caret's one-shot
+            // initialization job is done for it.
+            if let Some(key) = window_key {
+                self.initialized_roots.insert(key);
+            }
             self.publish_status(computed.item);
             let _ = host::schedule(STATUS_POLL_TIMER, STATUS_POLL_MS);
         }
@@ -414,8 +453,12 @@ impl GerritPush {
         self.refresh_status(ctx.project(), true);
     }
 
-    fn apply_status_from_state(&mut self, state: &State) {
+    fn apply_status_from_state(&mut self, state: &State, ctx: &Invocation) {
         self.status_window_context = true;
+        // Opening/refreshing the dialog in a window initializes it too.
+        if let Some(key) = invocation_window_key(ctx) {
+            self.initialized_roots.insert(key);
+        }
         let item = match &state.push_blocked {
             Some(reason) => blocked_item(reason),
             None => {
@@ -599,7 +642,7 @@ impl GerritPush {
                 let _task = host::begin_task("Gerrit Push", false);
                 let state = self.build_state(ctx, &prefs, "", "", "");
                 if state.fatal.is_none() {
-                    self.apply_status_from_state(&state);
+                    self.apply_status_from_state(&state, ctx);
                 }
                 post(serde_json::json!({ "op": "state", "reason": "init", "state": state }));
             }
@@ -616,7 +659,7 @@ impl GerritPush {
                     // Follow the dialog only while its target is the default
                     // (current branch); a typed target is a one-off push.
                     if req.target.trim().is_empty() {
-                        self.apply_status_from_state(&state);
+                        self.apply_status_from_state(&state, ctx);
                     }
                 }
                 post(serde_json::json!({ "op": "state", "reason": "refresh", "id": req.id, "state": state }));
@@ -1387,6 +1430,28 @@ fn discover_repos(project: &openidea_plugin::Project, project_root: &str) -> Vec
     roots
 }
 
+/// Repository roots for the status bar. Uses only the host's mapped roots
+/// (vcs_roots, cached with the project) -- unlike discover_repos, no
+/// git rev-parse --show-toplevel subprocess per refresh.
+fn status_repos(project: &openidea_plugin::Project, project_root: &str) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    if let Ok(vcs_roots) = project.vcs_roots() {
+        for root in vcs_roots {
+            let path = normalize_root(&root);
+            if !path.is_empty() && !roots.iter().any(|r| same_root(r, &path)) {
+                roots.push(path);
+            }
+        }
+    }
+    roots.sort();
+    // Empty means the host has no mapped roots yet (or no vcs.read result):
+    // fall back to the old discovery so behavior is unchanged in that case.
+    if roots.is_empty() {
+        return discover_repos(project, project_root);
+    }
+    roots
+}
+
 /// Push URL of a remote, falling back to its fetch URL.
 fn remote_url_of(remotes: &[RemoteInfo], name: &str) -> String {
     remotes
@@ -1577,10 +1642,13 @@ impl Plugin for GerritPush {
             // own count so parallel project windows never show each other's.
             let _ = host::subscribe(EventKind::EditorFocused);
             let _ = host::subscribe(EventKind::FileOpened);
-            // Natural editing activity also starts a window's own chain.
+            // The caret is a one-shot initialization signal per window: it
+            // starts a window's chain once, then stays quiet (handle_events).
             let _ = host::subscribe(EventKind::CaretMoved);
             let _ = host::subscribe(EventKind::FileSaved);
             let _ = host::subscribe(EventKind::FilesChanged);
+            // Forget closed windows so reopening initializes them again.
+            let _ = host::subscribe(EventKind::ProjectClosed);
         }
         // If activation happens inside a window context, start this window's
         // poll chain immediately: the timer carries this window, so the count
@@ -1609,12 +1677,24 @@ impl Plugin for GerritPush {
                 Event::VcsChanged(_) | Event::EditorFocused(_) | Event::FileOpened(_) => {
                     let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
                 }
-                // Caret/save/disk activity arrive as Other kinds; they are the
-                // signals that fire when focus enters another window's editor.
-                Event::Other { kind, .. }
-                    if matches!(kind.as_str(), "caret-moved" | "file-saved" | "files-changed") =>
-                {
+                // The caret only initializes a window that has no count yet;
+                // afterwards ordinary cursor movement must not re-run git
+                // reads. It arrives as an Other kind, like save/disk activity.
+                Event::Other { kind, .. } if kind.as_str() == "caret-moved" => {
+                    if let Some(key) = invocation_window_key(ctx) {
+                        if !self.initialized_roots.contains(&key) {
+                            let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
+                        }
+                    }
+                }
+                // Saving and on-disk changes stay real refresh signals.
+                Event::Other { kind, .. } if matches!(kind.as_str(), "file-saved" | "files-changed") => {
                     let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
+                }
+                // A closed window forgets its initialization: the next open
+                // initializes it again on the first focus/caret signal.
+                Event::ProjectClosed(root) => {
+                    self.initialized_roots.remove(&root_key(root));
                 }
                 Event::Timer(id) if id == STATUS_TIMER => self.update_status_item(ctx),
                 Event::Timer(id) if id == STATUS_POLL_TIMER => self.update_status_item(ctx),
@@ -2247,6 +2327,14 @@ mod tests {
         host.set_project_root(Some("/work/proj"));
         let ahead = ahead.map(str::to_string);
         let url = url.to_string();
+        host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/work/proj".into(),
+            branch: Some("feature-6.7".into()),
+            upstream: base_found.then(|| "origin/feature-6.7".into()),
+            ahead: ahead.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
+            remotes: vec![("origin".into(), url.clone())],
+            ..Default::default()
+        }]);
         host.on_process("git", move |args, _stdin| {
             let joined = args.join(" ");
             let out = |status: i32, stdout: &str, stderr: &str| {
@@ -2292,6 +2380,9 @@ mod tests {
         let tooltip = item.tooltip.clone().unwrap_or_default();
         assert!(tooltip.contains("feature-6.7"), "{tooltip}");
         assert!(tooltip.contains("origin/feature-6.7"), "{tooltip}");
+        let runs = host.process_runs();
+        assert_eq!(runs.len(), 1, "status refresh should only run git remote -v: {runs:?}");
+        assert!(runs[0].args.iter().any(|a| a == "remote"), "{runs:?}");
     }
 
     #[test]
@@ -2300,6 +2391,42 @@ mod tests {
         let mut plugin = GerritPush::default();
         plugin.update_status_item(&host.invocation());
         assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ✓");
+    }
+
+    #[test]
+    fn status_ahead_uses_host_info_only_when_upstream_matches_the_target() {
+        let host = install_status_mock(Some("3"), true);
+        host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/work/proj".into(),
+            branch: Some("feature-6.7".into()),
+            upstream: Some("origin/feature-6.7".into()),
+            ahead: 7,
+            ..Default::default()
+        }]);
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 7");
+
+        let host = install_status_mock(Some("3"), true);
+        host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/work/proj".into(),
+            branch: Some("feature-6.7".into()),
+            upstream: Some("other/feature-6.7".into()),
+            ahead: 999,
+            ..Default::default()
+        }]);
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 3");
+    }
+
+    #[test]
+    fn status_refresh_falls_back_to_discover_repos_when_no_vcs_roots() {
+        let host = install_status_mock(Some("3"), true);
+        host.set_vcs_repositories(vec![]);
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 3");
     }
 
     #[test]
@@ -2360,15 +2487,77 @@ mod tests {
    }
 
     #[test]
-    fn caret_moved_other_event_arms_the_debounce() {
+    fn caret_moved_initializes_once_then_stops_refreshing() {
+        let host = install_status_mock(Some("1"), true);
+        let mut plugin = GerritPush::default();
+        let caret = || Event::Other { kind: "caret-moved".into(), data: "{}".into() };
+        // The first caret in an untouched window arms the debounce.
+        plugin.handle_events(&[caret()], &host.invocation());
+        assert_eq!(host.timers().get("gerrit-status"), Some(&600));
+        assert!(host.status_items().is_empty());
+        // It fires: the window gets its count and counts as initialized.
+        let fired = host.fire_timer("gerrit-status").expect("timer pending");
+        plugin.handle_events(&[fired], &host.invocation());
+        assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 1");
+        // Ordinary cursor movement afterwards schedules no refresh.
+        plugin.handle_events(&[caret(), caret()], &host.invocation());
+        assert_eq!(host.timers().get("gerrit-status"), None);
+    }
+
+    #[test]
+    fn caret_in_another_uninitialized_window_still_arms() {
+        let host = install_status_mock(Some("1"), true);
+        let mut plugin = GerritPush::default();
+        let caret = || Event::Other { kind: "caret-moved".into(), data: "{}".into() };
+        plugin.handle_events(&[caret()], &host.invocation());
+        let fired = host.fire_timer("gerrit-status").expect("timer pending");
+        plugin.handle_events(&[fired], &host.invocation());
+        // A different project window has never shown a count.
+        host.set_project_root(Some("/work/other"));
+        plugin.handle_events(&[caret()], &host.invocation());
+        assert_eq!(host.timers().get("gerrit-status"), Some(&600));
+    }
+
+    #[test]
+    fn file_saved_still_refreshes_after_initialization() {
         let host = install_status_mock(Some("1"), true);
         let mut plugin = GerritPush::default();
         plugin.handle_events(
             &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
             &host.invocation(),
         );
+        let fired = host.fire_timer("gerrit-status").expect("timer pending");
+        plugin.handle_events(&[fired], &host.invocation());
+        plugin.handle_events(
+            &[Event::Other { kind: "file-saved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
         assert_eq!(host.timers().get("gerrit-status"), Some(&600));
-        assert!(host.status_items().is_empty());
+    }
+
+    #[test]
+    fn project_closed_lets_the_caret_initialize_again() {
+        let host = install_status_mock(Some("1"), true);
+        let mut plugin = GerritPush::default();
+        let caret = || Event::Other { kind: "caret-moved".into(), data: "{}".into() };
+        plugin.handle_events(&[caret()], &host.invocation());
+        let fired = host.fire_timer("gerrit-status").expect("timer pending");
+        plugin.handle_events(&[fired], &host.invocation());
+        plugin.handle_events(&[Event::ProjectClosed("/work/proj".into())], &host.invocation());
+        plugin.handle_events(&[caret()], &host.invocation());
+        assert_eq!(host.timers().get("gerrit-status"), Some(&600));
+    }
+
+    #[test]
+    fn dialog_ready_counts_as_initialization() {
+        let host = install_status_mock(Some("3"), true);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
+        plugin.handle_events(
+            &[Event::Other { kind: "caret-moved".into(), data: "{}".into() }],
+            &host.invocation(),
+        );
+        assert_eq!(host.timers().get("gerrit-status"), None);
     }
 
     #[test]
