@@ -128,7 +128,9 @@ struct State {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorktreeView {
-    /// At most the first 200 changes; `total` carries the real count.
+    /// At most the first 1000 changes; `total` carries the real count. The
+    /// confirmation panel checks files individually, so changes beyond the
+    /// cap are unlisted and never folded in.
     files: Vec<git::TrackedChange>,
     total: usize,
     truncated: bool,
@@ -621,9 +623,9 @@ impl GerritPush {
             if !changes.is_empty() {
                 let total = changes.len();
                 state.worktree = Some(WorktreeView {
-                    files: changes.iter().take(200).cloned().collect(),
+                    files: changes.iter().take(1000).cloned().collect(),
                     total,
-                    truncated: total > 200,
+                    truncated: total > 1000,
                     untracked: git::untracked_count(&repo),
                 });
             }
@@ -1168,7 +1170,7 @@ impl GerritPush {
             task.report(1, Some(4), Some(message));
             !task.is_cancelled()
         };
-        let outcome = match git::amend_with_worktree(&repo, &mut progress) {
+        let outcome = match git::amend_with_worktree(&repo, form.amend_paths.as_deref(), &mut progress) {
             Ok(outcome) => outcome,
             Err(failure) => {
                 task.report(0, Some(4), Some("Amend 失败"));
@@ -2908,5 +2910,33 @@ mod tests {
         assert_eq!(wt.files[0].path, "src/a.rs");
         assert_eq!(wt.untracked, 1);
         assert!(!wt.truncated);
+    }
+
+    #[test]
+    fn amend_push_folds_only_checked_paths() {
+        let host = install_amend_push_mock(0, "", false);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":54,"form":{"repo":"/work/proj","remote":"origin","target":"master","amendPaths":["src/a.rs"]}}"#,
+            &host.invocation(),
+        );
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        let add = host.process_runs().into_iter().find(|r| r.args.iter().any(|a| a == "add")).expect("git add ran");
+        assert!(add.args.iter().any(|a| a == "src/a.rs"));
+    }
+
+    #[test]
+    fn amend_push_refuses_stale_checked_path() {
+        let host = install_amend_push_mock(0, "", false);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":55,"form":{"repo":"/work/proj","remote":"origin","target":"master","amendPaths":["src/gone.rs"]}}"#,
+            &host.invocation(),
+        );
+        let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
+        assert!(messages.iter().any(|m| m.contains("\"id\":55") && m.contains("已不在工作区改动中")), "{messages:?}");
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
 }

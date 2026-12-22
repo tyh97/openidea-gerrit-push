@@ -496,15 +496,18 @@ pub struct WorktreeAmendOutcome {
     pub change_id_preserved: bool,
 }
 
-/// Amends HEAD with every tracked worktree change (staged and unstaged) and
-/// keeps the commit message, so the existing Change-Id rides along and the
-/// next push updates the same Gerrit Change as a new patch set. Untracked
-/// files are never swept in. Uses the same private temporary index as the
-/// one-step commit; the real index is aligned afterwards and the working
-/// tree stays untouched. Refuses detached HEAD, an in-progress merge/
+/// Amends HEAD with the checked tracked worktree changes (staged and
+/// unstaged) and keeps the commit message, so the existing Change-Id rides
+/// along and the next push updates the same Gerrit Change as a new patch set.
+/// `selected` is the confirmation panel's checklist; `None` folds in every
+/// tracked change. A checked path that is no longer a live tracked change
+/// refuses the amend, so a stale checklist cannot sweep in unrelated work.
+/// Untracked files are never swept in. Uses the same private temporary index
+/// as the one-step commit; the real index is aligned afterwards and the
+/// working tree stays untouched. Refuses detached HEAD, an in-progress merge/
 /// cherry-pick/rebase/revert, a HEAD without Change-Id, and an empty
 /// tracked diff.
-pub fn amend_with_worktree(repo: &str, progress: &mut dyn FnMut(&str) -> bool) -> Result<WorktreeAmendOutcome, CommitFailure> {
+pub fn amend_with_worktree(repo: &str, selected: Option<&[String]>, progress: &mut dyn FnMut(&str) -> bool) -> Result<WorktreeAmendOutcome, CommitFailure> {
     let fail = |message: String| CommitFailure::message(message);
     let head = head_commit(repo).map_err(|_| fail("仓库还没有任何提交，无法 amend。".into()))?;
     let branch = current_branch(repo).unwrap_or_default();
@@ -541,6 +544,23 @@ pub fn amend_with_worktree(repo: &str, progress: &mut dyn FnMut(&str) -> bool) -
     if changes.is_empty() {
         return Err(fail("工作区没有已跟踪文件的改动可并入 HEAD；未跟踪的新文件不会并入，需要时请用「提交并推送 Gerrit…」。".into()));
     }
+    // The panel may fold in only a checked subset. Every checked path must
+    // still be a live tracked change, or the user's agreement is stale.
+    let changes = match selected {
+        None => changes,
+        Some(picked) => {
+            for path in picked {
+                if !changes.iter().any(|c| &c.path == path) {
+                    return Err(fail(format!("勾选的文件已不在工作区改动中：{path}，请刷新后重新勾选。")));
+                }
+            }
+            let subset: Vec<TrackedChange> = changes.into_iter().filter(|c| picked.iter().any(|p| p == &c.path)).collect();
+            if subset.is_empty() {
+                return Err(fail("没有勾选任何要并入 HEAD 的文件。".into()));
+            }
+            subset
+        }
+    };
     let file_count = changes.len();
     if !progress("正在准备临时索引…") {
         return Err(fail("已取消：没有产生提交。".into()));
@@ -1378,13 +1398,14 @@ mod tests {
         merge: bool,
         head_has_id: bool,
         no_changes: bool,
+        rename: bool,
         commit_fails: bool,
         id_lost: bool,
         reset_fails: bool,
     }
     impl Default for WorktreeAmendCfg {
         fn default() -> Self {
-            Self { detached: false, rebase: false, merge: false, head_has_id: true, no_changes: false, commit_fails: false, id_lost: false, reset_fails: false }
+        Self { detached: false, rebase: false, merge: false, head_has_id: true, no_changes: false, rename: false, commit_fails: false, id_lost: false, reset_fails: false }
         }
     }
     fn install_worktree_amend_mock(cfg: WorktreeAmendCfg) -> openidea_plugin::mock::MockHost {
@@ -1404,7 +1425,13 @@ mod tests {
             };
             let done = *state.borrow();
             if joined.contains("diff HEAD --name-status") {
-                if cfg.no_changes { out(0, "", "") } else { out(0, "M\0src/a.rs\0D\0src/gone.rs\0", "") }
+                if cfg.no_changes {
+                    out(0, "", "")
+                } else if cfg.rename {
+                    out(0, "M\0src/a.rs\0R100\0src/old.rs\0src/new.rs\0", "")
+                } else {
+                    out(0, "M\0src/a.rs\0D\0src/gone.rs\0", "")
+                }
             } else if joined.contains("commit --amend") {
                 if cfg.commit_fails {
                     out(1, "", "pre-commit hook failed: lint errors")
@@ -1470,7 +1497,7 @@ mod tests {
     #[test]
     fn worktree_amend_folds_changes_and_keeps_change_id() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg::default());
-        let outcome = amend_with_worktree("/work/proj", &mut |_| true).expect("amend ok");
+        let outcome = amend_with_worktree("/work/proj", None, &mut |_| true).expect("amend ok");
         assert!(outcome.change_id_preserved);
         assert_eq!(outcome.file_count, 2);
         assert_eq!(outcome.old_hash, "1111111111111111111111111111111111111111");
@@ -1490,7 +1517,7 @@ mod tests {
     #[test]
     fn worktree_amend_refuses_without_tracked_changes() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { no_changes: true, ..Default::default() });
-        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        let err = amend_with_worktree("/work/proj", None, &mut |_| true).unwrap_err();
         assert!(err.error.contains("没有已跟踪文件的改动"), "{}", err.error);
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
@@ -1498,7 +1525,7 @@ mod tests {
     #[test]
     fn worktree_amend_refuses_detached_head() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { detached: true, ..Default::default() });
-        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        let err = amend_with_worktree("/work/proj", None, &mut |_| true).unwrap_err();
         assert!(err.error.contains("分离头指针"), "{}", err.error);
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
@@ -1506,7 +1533,7 @@ mod tests {
     #[test]
     fn worktree_amend_refuses_head_without_change_id() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { head_has_id: false, ..Default::default() });
-        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        let err = amend_with_worktree("/work/proj", None, &mut |_| true).unwrap_err();
         assert!(err.error.contains("没有 Change-Id"), "{}", err.error);
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
@@ -1514,7 +1541,7 @@ mod tests {
     #[test]
     fn worktree_amend_refuses_during_rebase() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { rebase: true, ..Default::default() });
-        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        let err = amend_with_worktree("/work/proj", None, &mut |_| true).unwrap_err();
         assert!(err.error.contains("rebase 过程中"), "{}", err.error);
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
@@ -1522,7 +1549,7 @@ mod tests {
     #[test]
     fn worktree_amend_refuses_during_merge() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { merge: true, ..Default::default() });
-        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        let err = amend_with_worktree("/work/proj", None, &mut |_| true).unwrap_err();
         assert!(err.error.contains("merge 过程中"), "{}", err.error);
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
@@ -1530,7 +1557,7 @@ mod tests {
     #[test]
     fn worktree_amend_reports_hook_rejection() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { commit_fails: true, ..Default::default() });
-        let err = amend_with_worktree("/work/proj", &mut |_| true).unwrap_err();
+        let err = amend_with_worktree("/work/proj", None, &mut |_| true).unwrap_err();
         assert!(err.error.contains("HEAD 未变"), "{}", err.error);
         assert!(err.output.contains("pre-commit hook failed"));
         let _ = host;
@@ -1539,7 +1566,7 @@ mod tests {
     #[test]
     fn worktree_amend_flags_lost_change_id() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { id_lost: true, ..Default::default() });
-        let outcome = amend_with_worktree("/work/proj", &mut |_| true).expect("amend ran");
+        let outcome = amend_with_worktree("/work/proj", None, &mut |_| true).expect("amend ran");
         assert!(!outcome.change_id_preserved);
         assert_eq!(outcome.hash, "3333333333333333333333333333333333333333");
         let _ = host;
@@ -1548,7 +1575,7 @@ mod tests {
     #[test]
     fn worktree_amend_warns_when_index_sync_fails() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg { reset_fails: true, ..Default::default() });
-        let outcome = amend_with_worktree("/work/proj", &mut |_| true).expect("amend ok");
+        let outcome = amend_with_worktree("/work/proj", None, &mut |_| true).expect("amend ok");
         assert!(outcome.warning.as_deref().unwrap_or("").contains("同步真实索引失败"));
         let _ = host;
     }
@@ -1556,8 +1583,55 @@ mod tests {
     #[test]
     fn worktree_amend_stops_when_cancelled() {
         let host = install_worktree_amend_mock(WorktreeAmendCfg::default());
-        let err = amend_with_worktree("/work/proj", &mut |_| false).unwrap_err();
+        let err = amend_with_worktree("/work/proj", None, &mut |_| false).unwrap_err();
         assert!(err.error.contains("已取消"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn worktree_amend_folds_only_checked_paths() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg::default());
+        let picked = vec!["src/a.rs".to_string()];
+        let outcome = amend_with_worktree("/work/proj", Some(&picked), &mut |_| true).expect("amend ok");
+        assert_eq!(outcome.file_count, 1);
+        assert!(outcome.change_id_preserved);
+        let runs = host.process_runs();
+        let add = runs.iter().find(|r| r.args.iter().any(|a| a == "add")).expect("git add ran");
+        assert!(add.args.iter().any(|a| a == "src/a.rs"));
+        assert!(!add.args.iter().any(|a| a == "src/gone.rs"));
+        // The real index is aligned only for the checked path.
+        let reset = runs.iter().find(|r| r.args.iter().any(|a| a == "reset")).expect("git reset ran");
+        assert!(reset.args.iter().any(|a| a == "src/a.rs"));
+        assert!(!reset.args.iter().any(|a| a == "src/gone.rs"));
+    }
+
+    #[test]
+    fn worktree_amend_checked_rename_includes_old_path() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg { rename: true, ..Default::default() });
+        let picked = vec!["src/new.rs".to_string()];
+        let outcome = amend_with_worktree("/work/proj", Some(&picked), &mut |_| true).expect("amend ok");
+        assert_eq!(outcome.file_count, 1);
+        let runs = host.process_runs();
+        let add = runs.iter().find(|r| r.args.iter().any(|a| a == "add")).expect("git add ran");
+        assert!(add.args.iter().any(|a| a == "src/new.rs"));
+        assert!(add.args.iter().any(|a| a == "src/old.rs"));
+        assert!(!add.args.iter().any(|a| a == "src/a.rs"));
+    }
+
+    #[test]
+    fn worktree_amend_refuses_stale_checked_path() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg::default());
+        let picked = vec!["src/other.rs".to_string()];
+        let err = amend_with_worktree("/work/proj", Some(&picked), &mut |_| true).unwrap_err();
+        assert!(err.error.contains("已不在工作区改动中"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn worktree_amend_refuses_empty_checklist() {
+        let host = install_worktree_amend_mock(WorktreeAmendCfg::default());
+        let err = amend_with_worktree("/work/proj", Some(&[]), &mut |_| true).unwrap_err();
+        assert!(err.error.contains("没有勾选"), "{}", err.error);
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
 }

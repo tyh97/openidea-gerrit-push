@@ -16,6 +16,9 @@ pub struct PushForm {
     pub hashtags: String,
     /// "" (default), "wip" or "ready".
     pub wip: String,
+    /// Checked tracked paths the amend-push flow folds into HEAD; `None`
+    /// means every tracked change (a caller that sends no checklist).
+    pub amend_paths: Option<Vec<String>>,
 }
 
 /// A validated Gerrit destination: `refs/for/<branch>%<options>`.

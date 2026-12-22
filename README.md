@@ -11,7 +11,7 @@
 ## 功能
 
 - **一步提交并推送（0.2.0+）**：在提交工具窗口 / 提交对话框的消息上方工具栏点「提交并推送 Gerrit…」，确认弹窗里的待提交改动与提交信息后，先执行 `git commit`（运行 Git 钩子，Gerrit 的 `commit-msg` 钩子会生成 Change-Id），再连同当前分支已有但未推送的提交一起推送到 `refs/for/<当前分支>`。支持只勾选部分文件 / 部分代码块与 Amend（含仅改提交信息）。
-- **Amend 并更新补丁集**：评审打回后，在推送窗口点「Amend 并更新补丁集…」，确认面板列出将并入的文件，一键把工作区已跟踪文件的改动（含已暂存）并入 HEAD，保留提交信息与 Change-Id，随后推送新补丁集更新原 Change；未跟踪的新文件不会并入。
+- **Amend 并更新补丁集**：评审打回后，在推送窗口点「Amend 并更新补丁集…」，确认面板列出工作区已跟踪文件的改动（含已暂存），默认全选、可只勾选部分文件并入 HEAD，保留提交信息与 Change-Id，随后推送新补丁集更新原 Change；未勾选的改动保留在工作区，未跟踪的新文件不会并入。
 - **自动组装 `refs/for/…`**：默认目标分支**跟随当前分支**（当前在 `feature-6.7` 时生成 `refs/for/feature-6.7`，在 `master` 时生成 `refs/for/master`），可手动修改；detached HEAD 时回退到 `master`。自动附带 `%r=…,cc=…,topic=…,hashtag=…,wip|ready` 等 Gerrit push options。
 - **提交列表**：按 `<remote>/<目标分支>..HEAD` 列出待推送提交（最多 100 个）；可按“推送到哪个提交”只推前面一部分（所选提交及其更早提交）。
 - **Change-Id 检查**：逐条标注是否带 `Change-Id` 页脚；缺少时给出 `commit-msg` 钩子安装命令，并要求勾选确认才允许继续推送。
@@ -77,13 +77,14 @@
 Change 已在 Gerrit 上、评审意见要求修改时，不必再走「改代码 → 暂存 → 原生 Amend 提交 → 推送」四步：
 
 1. 在工作区改好代码（不需要手动暂存），打开「推送到 Gerrit…」窗口。
-2. 「工作区有 N 项未提交的改动」提示下会出现 **Amend 并更新补丁集…** 按钮（条件：最新提交带 Change-Id、非 detached HEAD、「推送至此」选在最新提交）。点击后展开确认面板，列出将并入 HEAD 的文件清单与目标 ref。
-3. 点 **确认 Amend 并推送**：插件用 HEAD 播种的临时索引执行 `git commit --amend --no-edit`，把已跟踪文件的改动（已暂存 + 未暂存）并入 HEAD，提交信息与 Change-Id 保持不变（Git 钩子照常运行），随后推送到 `refs/for/<目标分支>`——Gerrit 上是原 Change 的新补丁集，不会新建 Change。
+2. 「工作区有 N 项未提交的改动」提示下会出现 **Amend 并更新补丁集…** 按钮（条件：最新提交带 Change-Id、非 detached HEAD、「推送至此」选在最新提交）。点击后展开确认面板，列出已跟踪改动的文件清单与目标 ref；清单默认全选，可取消勾选只并入部分文件（未勾选的改动保留在工作区）。文件多时清单在面板内部滚动，确认/取消按钮始终可见，不会遮住窗口底部。
+3. 点 **确认 Amend 并推送**：插件用 HEAD 播种的临时索引执行 `git commit --amend --no-edit`，只把勾选文件的改动（已暂存 + 未暂存）并入 HEAD，提交信息与 Change-Id 保持不变（Git 钩子照常运行），随后推送到 `refs/for/<目标分支>`——Gerrit 上是原 Change 的新补丁集，不会新建 Change。
 4. 结果页显示「Amend 并推送成功」与 Change 链接； amend 成功但推送失败时显示「已 Amend，推送失败」，可点 **继续推送** 调整后重试，不会重复 amend。
 
 说明与守卫：
 
-- 未跟踪的新文件不会并入（确认面板会提示数量）；需要提交新文件请用「提交并推送 Gerrit…」。
+- 未跟踪的新文件不会并入；需要提交新文件请用「提交并推送 Gerrit…」。
+- 只并入勾选的路径（重命名/复制会连同旧路径一起处理）；一个都没勾时确认按钮不可用；勾选的文件若已不在工作区改动中（期间被还原或提交），会拒绝执行并提示刷新后重新勾选。文件超过 1000 个时只列出前 1000 个，勾选与全选只作用于列出的文件，未列出的不会并入。
 - detached HEAD、merge / cherry-pick / rebase / revert 进行中、HEAD 没有 Change-Id、工作区没有已跟踪改动时拒绝执行并给出原因；HEAD 缺 Change-Id 时先用「Amend HEAD 补 Change-Id」。
 - amend 后若提交信息的 Change-Id 丢失或变化（钩子非官方版本等），不会执行推送并明确报错，避免误建新 Change。
 - 真实索引在 amend 后按并入的路径同步（`git reset -q HEAD -- <paths>`），工作区文件本身不被改动；同步失败会在结果中提示。
@@ -216,7 +217,7 @@ pwsh scripts/release.ps1
 | 页面 → 插件 | `commit-push` | 一步提交并推送：按提交窗口 draft 执行 `git commit`，再 `git push` 到 Gerrit（`state.pending` 存在时可用） |
 | 页面 → 插件 | `amend-head` | 一键 amend HEAD 补 Change-Id（`repo` 指定仓库；需已装 commit-msg 钩子；暂存区改动不受影响） |
 | 插件 → 页面 | `amend-result` | `ok`、`message`、`output`、`oldHash`、`newHash`；成功后页面刷新提交列表，提交模式下同步更新 HEAD 守卫 |
-| 页面 → 插件 | `amend-push` | Amend 并更新补丁集：把工作区已跟踪改动并入 HEAD（保留提交信息与 Change-Id），再 `git push` 到 Gerrit；结果 `committed: true, amended: true` |
+| 页面 → 插件 | `amend-push` | Amend 并更新补丁集：把勾选的工作区已跟踪改动并入 HEAD（保留提交信息与 Change-Id），再 `git push` 到 Gerrit；`form.amendPaths` 为勾选路径清单（缺省并入全部已跟踪改动）；结果 `committed: true, amended: true` |
 | 页面 → 插件 | `copy` | 把文本写入系统剪贴板（由插件调用宿主 `clipboard` 能力） |
 | 插件 → 页面 | `copied` | 复制结果（`ok` / `error`），页面据此提示成功或“请允许 clipboard 权限” |
 | 插件 → 页面 | `push-result`（提交模式） | 额外包含 `committed`、`commitHash`；提交成功但推送失败时 `committed: true, ok: false` |

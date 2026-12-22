@@ -78,6 +78,7 @@
     amendResult: null,
     amendConfirm: false,
     amendPushing: false,
+    amendSel: null,
   };
 
   let previewTimer = 0;
@@ -309,6 +310,12 @@
     const commits = sel.commits || [];
     el.commitList.innerHTML = "";
     el.commitsNotice.innerHTML = "";
+    const oldPanel = el.commitsCard.querySelector(".amend-confirm");
+    if (oldPanel) oldPanel.remove();
+    if (s.amendConfirm && !canAmendPush()) {
+      s.amendConfirm = false;
+      s.amendSel = null;
+    }
 
     if (!commits.length) {
       el.commitsNotice.appendChild(
@@ -349,9 +356,13 @@
       el.commitsNotice.appendChild(noticeNode("warn", "当前处于分离头指针（detached HEAD）状态，将按所选提交的 SHA 推送。"));
     }
     if (sel.dirtyFiles > 0 && !commitMode) {
-      el.commitsNotice.appendChild(
-        noticeNode("warn", "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。")
-      );
+      // During amend confirmation the panel itself lists the worktree changes,
+      // so the generic dirty warning is redundant (and misleading) there.
+      if (!s.amendConfirm) {
+        el.commitsNotice.appendChild(
+          noticeNode("warn", "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。")
+        );
+      }
       // Amend-and-push: fold the tracked worktree changes into HEAD and send
       // a new patch set of the same Change (message + Change-Id preserved).
       if (canAmendPush()) {
@@ -366,6 +377,8 @@
         btn.addEventListener("click", () => {
           if (s.pushing) return;
           s.amendConfirm = !s.amendConfirm;
+          const files = (s.sel && s.sel.worktree && s.sel.worktree.files) || [];
+          s.amendSel = s.amendConfirm ? new Set(files.map((f) => f.path)) : null;
           renderCommits();
           updatePushEnabled();
         });
@@ -377,9 +390,15 @@
           row.appendChild(busy);
         }
         el.commitsNotice.appendChild(row);
-        if (s.amendConfirm) el.commitsNotice.appendChild(amendConfirmPanel());
       }
     }
+
+    // The panel is a card-level flex child (not part of the notices) so it
+    // can shrink and scroll inside the card instead of overflowing it.
+    if (s.amendConfirm) el.commitsCard.insertBefore(amendConfirmPanel(), el.commitList);
+    // The panel replaces the commit list while confirming: HEAD is already
+    // named in the panel title, and the freed height goes to the file list.
+    show(el.commitList, !s.amendConfirm);
 
     const idx = includedIndex();
     const included = commitMode ? commits.slice() : includedCommits();
@@ -559,45 +578,71 @@
     const sel = s.sel || {};
     const wt = sel.worktree || { files: [], total: 0, untracked: 0, truncated: false };
     const head = (sel.commits || [])[0] || {};
+    const files = wt.files || [];
+    if (!s.amendSel) s.amendSel = new Set(files.map((f) => f.path));
+    const selected = s.amendSel;
     const panel = document.createElement("div");
     panel.className = "amend-confirm";
     const title = document.createElement("div");
     title.className = "notice-title";
     const dest = s.preview.destination || "refs/for/" + normalizeTargetLabel(el.targetInput.value);
-    title.textContent =
-      "将把 " + wt.total + " 个文件的改动并入 HEAD（" + shortHash(head.hash) + " " + (head.subject || "") +
+    const tail = "（" + shortHash(head.hash) + " " + (head.subject || "") +
       "），保留提交信息与 Change-Id，然后推送到 " + (sel.remote || "origin") + " · " + dest + "。";
     panel.appendChild(title);
     const sub = document.createElement("div");
     sub.className = "notice-sub";
-    sub.textContent = "已暂存与未暂存的已跟踪文件改动都会并入；推送后更新原 Change 的补丁集，不会新建 Change。";
+    sub.textContent = "勾选要并入的文件（含已暂存改动），未勾选的保留在工作区；推送更新原 Change 的补丁集。";
     panel.appendChild(sub);
-    if (wt.untracked > 0) {
-      const un = document.createElement("div");
-      un.className = "notice-sub";
-      un.textContent = "另有 " + wt.untracked + " 个未跟踪新文件不会并入；需要提交新文件请用「提交并推送 Gerrit…」。";
-      panel.appendChild(un);
-    }
+    const selectRow = document.createElement("div");
+    selectRow.className = "amend-select-row";
+    const allWrap = document.createElement("label");
+    allWrap.className = "amend-select-all";
+    const all = document.createElement("input");
+    all.type = "checkbox";
+    const allText = document.createElement("span");
+    allText.textContent = "全选";
+    allWrap.appendChild(all);
+    allWrap.appendChild(allText);
+    const count = document.createElement("span");
+    count.className = "amend-select-count";
+    selectRow.appendChild(allWrap);
+    selectRow.appendChild(count);
+    panel.appendChild(selectRow);
     const list = document.createElement("div");
     list.className = "amend-confirm-files";
-    for (const file of wt.files || []) {
-      const row = document.createElement("div");
-      row.className = "pending-file";
+    const rows = [];
+    const boxes = [];
+    for (const file of files) {
+      const row = document.createElement("label");
+      row.className = "pending-file amend-file";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = selected.has(file.path);
+      cb.addEventListener("change", () => {
+        if (cb.checked) selected.add(file.path);
+        else selected.delete(file.path);
+        row.classList.toggle("unchecked", !cb.checked);
+        sync();
+      });
       const badge = document.createElement("span");
       badge.className = "badge";
       badge.textContent = statusLabel(file.status);
       const code = document.createElement("code");
       code.textContent = file.oldPath && file.oldPath !== file.path ? file.oldPath + " → " + file.path : file.path;
       code.title = code.textContent;
+      row.appendChild(cb);
       row.appendChild(badge);
       row.appendChild(code);
+      row.classList.toggle("unchecked", !cb.checked);
+      rows.push(row);
+      boxes.push(cb);
       list.appendChild(row);
     }
     panel.appendChild(list);
     if (wt.truncated) {
       const tr = document.createElement("div");
       tr.className = "notice-sub";
-      tr.textContent = "文件较多，仅显示前 " + (wt.files || []).length + " 个（共 " + wt.total + " 个），全部都会并入。";
+      tr.textContent = "文件较多，仅列出前 " + files.length + " 个（共 " + wt.total + " 个）；勾选与全选只作用于列出的文件，未列出的不会并入。";
       panel.appendChild(tr);
     }
     const actions = document.createElement("div");
@@ -606,7 +651,6 @@
     ok.type = "button";
     ok.className = "btn primary";
     ok.textContent = "确认 Amend 并推送";
-    ok.disabled = s.pushing;
     ok.addEventListener("click", doAmendPush);
     const cancel = document.createElement("button");
     cancel.type = "button";
@@ -615,24 +659,51 @@
     cancel.disabled = s.pushing;
     cancel.addEventListener("click", () => {
       s.amendConfirm = false;
+      s.amendSel = null;
       renderCommits();
       updatePushEnabled();
     });
     actions.appendChild(ok);
     actions.appendChild(cancel);
     panel.appendChild(actions);
+    // In-place refresh keeps the file list's scroll position while checking.
+    function sync() {
+      title.textContent = "将把 " + selected.size + " 个文件的改动并入 HEAD" + tail;
+      count.textContent = "已选 " + selected.size + " / " + files.length + " 个文件";
+      all.checked = files.length > 0 && selected.size === files.length;
+      all.indeterminate = selected.size > 0 && selected.size < files.length;
+      ok.disabled = s.pushing || selected.size === 0;
+      ok.title = selected.size === 0 ? "请至少勾选一个要并入的文件" : "";
+    }
+    all.addEventListener("change", () => {
+      selected.clear();
+      if (all.checked) for (const f of files) selected.add(f.path);
+      for (let i = 0; i < boxes.length; i++) {
+        boxes[i].checked = all.checked;
+        rows[i].classList.toggle("unchecked", !all.checked);
+      }
+      sync();
+    });
+    sync();
     return panel;
   }
 
   function doAmendPush() {
     if (s.pushing || !canAmendPush()) return;
+    const files = (s.sel && s.sel.worktree && s.sel.worktree.files) || [];
+    const selected = s.amendSel || new Set(files.map((f) => f.path));
+    const paths = files.filter((f) => selected.has(f.path)).map((f) => f.path);
+    if (!paths.length) return;
     s.pushing = true;
     s.amendPushing = true;
     s.amendConfirm = false;
+    s.amendSel = null;
     s.pushId += 1;
     renderCommits();
     updatePushEnabled();
-    send({ op: "amend-push", id: s.pushId, form: collectForm() });
+    const form = collectForm();
+    form.amendPaths = paths;
+    send({ op: "amend-push", id: s.pushId, form: form });
   }
 
   function updatePreviewUI() {
@@ -707,7 +778,7 @@
     } else if (s.loading) {
       setStatus("正在读取仓库信息…", "");
     } else if (s.amendConfirm) {
-      setStatus("请核对要并入 HEAD 的文件清单，确认后推送新补丁集", "");
+      setStatus("请勾选要并入 HEAD 的文件并核对清单，确认后推送新补丁集", "");
     } else if (s.sel.pushBlocked) {
       setStatus(s.sel.pushBlocked, "error");
     } else if (commitMode && pending && pending.warning) {
@@ -817,6 +888,7 @@
     s.amending = false;
     s.amendResult = null;
     s.amendConfirm = false;
+    s.amendSel = null;
     s.amendPushing = false;
     s.amendId += 1;
     // Invalidate any refresh still in flight so its state cannot replace init.
@@ -922,6 +994,7 @@
     s.amending = false;
     s.amendResult = null;
     s.amendConfirm = false;
+    s.amendSel = null;
     s.amendPushing = false;
     s.preview = { destination: "", command: "", error: "" };
     s.previewPending = true;
