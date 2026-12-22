@@ -151,6 +151,9 @@ main { flex: 1; min-height: 0; overflow: hidden; }
   flex: none;
 }
 .card.grow { flex: 1; min-height: 0; }
+/* Last resort when notices + panel + list minimum exceed the card: scroll the
+   card instead of clipping or crushing any of them. */
+#commitsCard { overflow-y: auto; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 20px; }
 .card-head h3 { margin: 0; font-size: 12.5px; font-weight: 700; color: var(--fg-strong); letter-spacing: 0.02em; }
 .branch-pill {
@@ -247,7 +250,9 @@ select:disabled { opacity: 0.7; cursor: default; }
 .chip.r::before { content: "r="; color: var(--fg-muted); }
 .chip.cc::before { content: "cc="; color: var(--fg-muted); }
 
-.commit-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; min-height: 0; flex: 1; padding-right: 2px; }
+/* flex-basis auto lets a long list claim space from the recover panel; the
+   min-height keeps a readable box even when notices + panel are tall. */
+.commit-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; min-height: 96px; flex: 1 1 auto; padding-right: 2px; }
 .commit {
   display: flex;
   align-items: flex-start;
@@ -263,8 +268,9 @@ select:disabled { opacity: 0.7; cursor: default; }
 .commit input[type="radio"] { margin: 3px 0 0; accent-color: var(--accent); flex: none; }
 .commit-main { flex: 1; min-width: 0; }
 .commit-subject { color: var(--fg-strong); font-weight: 500; overflow-wrap: anywhere; }
-.commit-meta { color: var(--fg-muted); font-size: 11.5px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.commit-badges { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex: none; }
+.commit-line2 { display: flex; align-items: center; gap: 8px; margin-top: 1px; min-width: 0; }
+.commit-meta { color: var(--fg-muted); font-size: 11.5px; flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.commit-badges { display: flex; flex-direction: row; align-items: center; justify-content: flex-end; gap: 6px; flex: none; margin-left: auto; }
 .badge {
   font-size: 10.5px;
   line-height: 1.5;
@@ -456,4 +462,34 @@ select:disabled { opacity: 0.7; cursor: default; }
   .content { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
   .col-left { overflow: visible; }
   .card.grow { min-height: 220px; }
+}
+
+/* Dry-run precheck row and per-commit server verdicts. */
+.precheck-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 11.5px; color: var(--fg-muted); }
+.precheck-label { flex: 1 1 auto; min-width: 0; }
+.precheck-label.warn { color: var(--warning); }
+.badge.verdict-new { color: var(--info); }
+.badge.verdict-update { color: var(--success); }
+.badge.verdict-noop { color: var(--fg-muted); }
+.badge.verdict-merged { color: var(--success); }
+.badge.verdict-abandoned { color: var(--danger); }
+.badge.verdict-branch-mismatch { color: var(--warning); }
+
+/* Closed-change one-click recovery panel (form card and result view). */
+/* Never shrink: a half-clipped warning is worse than a scrolling card. */
+.recover-panel { border: 1px solid var(--danger); border-radius: 6px; background: var(--bg-elev); padding: 8px 12px; margin: 6px 0; flex: 0 0 auto; }
+.recover-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.recover-title-row code { font-family: var(--font-mono); font-size: 11px; color: var(--fg-muted); word-break: break-all; min-width: 0; }
+.recover-title { font-weight: 600; color: var(--danger); font-size: 12.5px; }
+.recover-sub { margin-top: 4px; font-size: 11.5px; color: var(--fg-muted); }
+.result .recover-panel { margin: 0 0 12px; }
+
+/* Short dialogs: scroll the left column instead of squeezing the commit list
+   into a sliver; the list keeps a capped but readable height of its own. */
+@media (max-height: 700px) {
+  .col-left { overflow-y: auto; }
+  .card.grow { flex: 0 0 auto; }
+  .commit-list { flex: 0 0 auto; max-height: 264px; }
+  .pending-files { flex: 0 0 auto; max-height: 264px; }
+  .amend-confirm { flex: 0 0 auto; max-height: 340px; }
 }

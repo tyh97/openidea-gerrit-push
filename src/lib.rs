@@ -4,6 +4,7 @@
 
 mod gerrit;
 mod git;
+mod precheck;
 
 use gerrit::PushForm;
 use git::{CommitInfo, RemoteInfo};
@@ -121,6 +122,8 @@ struct State {
     hook_hint: String,
     /// Known non-Gerrit remote (GitHub/GitLab…): push is refused with this reason.
     push_blocked: Option<String>,
+    /// Settings › Plugins › Gerrit Push 「推送前预检」 switch (default on).
+    precheck_enabled: bool,
     form: FormDefaults,
     pending: Option<PendingView>,
 }
@@ -231,7 +234,20 @@ struct GerritPush {
     /// project root because the invocation carries no window id; two windows
     /// of one project share the same count anyway.
     initialized_roots: HashSet<String>,
+    /// Last successfully built dialog state (ms, project root, JSON), served
+    /// from cache while the post-settings-change spawn penalty window is open.
+    last_state: Option<(u64, String, String)>,
+    /// When settings-changed last arrived; 0 = never.
+    settings_changed_at: u64,
 }
+
+/// The host's first git subprocess spawn after a settings change measured
+/// 20-40 s (cold penalty); later spawns are ~0.1 s again. While that window
+/// is open, serve the dialog from the last state cache and pause status
+/// refreshes so neither blocks the single-threaded instance (queued
+/// status-bar clicks otherwise read as "the dialog never opens").
+const SPAWN_QUARANTINE_MS: u32 = 45_000;
+const QUARANTINE_TIMER: &str = "gerrit-quarantine-end";
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -304,6 +320,12 @@ impl GerritPush {
         self.prefs = Some(prefs);
     }
 
+    /// Dry-run precheck switch from Settings › Plugins (default on). Off skips
+    /// every server-side precheck operation, including the amend-push gate.
+    fn precheck_enabled(&self) -> bool {
+        host::setting_bool("precheck").unwrap_or(true)
+    }
+
     fn save_prefs_from_form(&mut self, form: &PushForm) {
         let mut prefs = self.prefs();
         let repo = normalize_root(&form.repo);
@@ -336,6 +358,10 @@ impl GerritPush {
     /// Compute one project's status bar item: how many commits the current
     /// branch is ahead of `<remote>/<branch>` — what a push would send to
     /// review. Best-effort: any git failure degrades to a plain "Gerrit" item.
+    fn in_spawn_quarantine(&self) -> bool {
+        self.settings_changed_at > 0 && now_ms().saturating_sub(self.settings_changed_at) < SPAWN_QUARANTINE_MS as u64
+    }
+
     fn compute_status(&mut self, project: Option<openidea_plugin::Project>) -> ComputedStatus {
         host::log(
             LogLevel::Info,
@@ -452,6 +478,9 @@ impl GerritPush {
         // stays in the status bar.
         let task = host::begin_task("Gerrit 状态刷新", false);
         drop(task);
+        if self.in_spawn_quarantine() {
+            return;
+        }
         self.refresh_status(ctx.project(), true);
     }
 
@@ -527,6 +556,7 @@ impl GerritPush {
             wip: if prefs.wip.trim().is_empty() { "default".into() } else { prefs.wip.clone() },
         };
         let mut state = State { form, ..Default::default() };
+        state.precheck_enabled = host::setting_bool("precheck").unwrap_or(true);
         let Some(project) = ctx.project() else {
             state.fatal = Some("没有打开的项目，无法读取 Git 仓库。".into());
             return state;
@@ -640,9 +670,22 @@ impl GerritPush {
         let op = value.get("op").and_then(|v| v.as_str()).unwrap_or("");
         match op {
             "ready" => {
+                if self.in_spawn_quarantine() {
+                    let root_now = ctx.project().and_then(|p| p.root().ok()).unwrap_or_default();
+                    if let Some((_, root, json)) = &self.last_state {
+                        if *root == root_now {
+                            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(json) {
+                                val["precheckEnabled"] = serde_json::json!(self.precheck_enabled());
+                                post(serde_json::json!({ "op": "state", "reason": "init", "state": val }));
+                                return;
+                            }
+                        }
+                    }
+                }
                 let prefs = self.prefs();
                 let _task = host::begin_task("Gerrit Push", false);
                 let state = self.build_state(ctx, &prefs, "", "", "");
+                self.last_state = Some((now_ms(), state.project_root.clone(), serde_json::to_string(&state).unwrap_or_default()));
                 if state.fatal.is_none() {
                     self.apply_status_from_state(&state, ctx);
                 }
@@ -653,6 +696,7 @@ impl GerritPush {
                 let prefs = self.prefs();
                 let _task = host::begin_task("Gerrit Push", false);
                 let state = self.build_state(ctx, &prefs, &req.repo, &req.remote, &req.target);
+                self.last_state = Some((now_ms(), state.project_root.clone(), serde_json::to_string(&state).unwrap_or_default()));
                 if state.fatal.is_none() {
                     let mut prefs = self.prefs();
                     prefs.last_repo = normalize_root(&state.repo);
@@ -672,6 +716,11 @@ impl GerritPush {
                 if let Ok(v) = serde_json::to_value(&resp) {
                     post(v);
                 }
+            }
+            "precheck" => {
+                let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                let resp = self.precheck_response(&req, ctx);
+                post(resp);
             }
             "push" => {
                 let req: PushReq = serde_json::from_value(value).unwrap_or_default();
@@ -774,7 +823,117 @@ impl GerritPush {
                 );
             }
         }
-        let source = tip.clone().unwrap_or_else(|| "HEAD".to_string());
+        let recover = form.recover.as_deref().unwrap_or("").trim().to_string();
+        if !matches!(recover.as_str(), "" | "restore" | "new-id") {
+            return failed_result(req.id, format!("未知的恢复方式 `{recover}`"), String::new(), None, None, started);
+        }
+        // new-id recovery: rewrite HEAD's Change-Id first (message only), then
+        // push it as a brand-new change. Only HEAD can be rewritten this way.
+        let mut new_id_hash: Option<String> = None;
+        if recover == "new-id" {
+            let head = match git::head_commit(&repo) {
+                Ok(h) => h,
+                Err(_) => return failed_result(req.id, "仓库还没有任何提交，无法 amend。".into(), String::new(), None, None, started),
+            };
+            if let Some(t) = &tip {
+                if !t.eq_ignore_ascii_case(&head) {
+                    return failed_result(req.id, "换新 Change-Id 只重写 HEAD（最新提交）：请把「推送至此」选回最新提交后再试。".into(), String::new(), None, None, started);
+                }
+            }
+            let task = host::begin_task("换新 Change-Id", true);
+            task.report(0, Some(2), Some("正在重写 HEAD 的 Change-Id…"));
+            let mut progress = |m: &str| {
+                task.report(1, Some(2), Some(m));
+                !task.is_cancelled()
+            };
+            let rewritten = git::amend_new_change_id(&repo, None, &mut progress);
+            task.report(2, Some(2), Some("完成"));
+            drop(task);
+            match rewritten {
+                Ok(o) => {
+                    let fresh = o.new_change_id.as_deref().filter(|id| *id != o.old_change_id);
+                    if fresh.is_none() {
+                        self.update_status_item(ctx);
+                        let old_short: String = o.old_hash.chars().take(7).collect();
+                        return failed_result(
+                            req.id,
+                            format!("已 Amend（{old_short} → {}），但钩子没有生成新的 Change-Id，未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本，且未设置 gerrit.createChangeId=false。", o.short_hash),
+                            String::new(),
+                            None,
+                            None,
+                            started,
+                        );
+                    }
+                    if let Some(draft) = &self.pending {
+                        if draft_in_repo(draft, &repo) {
+                            self.pending_head = Some(o.hash.clone());
+                        }
+                    }
+                    new_id_hash = Some(o.hash);
+                }
+                Err(f) => return failed_result(req.id, f.error, String::new(), None, None, started),
+            }
+        }
+        if recover == "restore" {
+            // Restore the abandoned change the pushed tip belongs to, confirm
+            // it reopened, then fall through to the normal push.
+            let source_hash = match &tip {
+                Some(t) => t.clone(),
+                None => git::head_commit(&repo).unwrap_or_default(),
+            };
+            let cid = git::message_of(&repo, &source_hash).and_then(|m| git::change_id_of(&m));
+            let Some(cid) = cid else {
+                return failed_result(req.id, "所选提交没有 Change-Id，无法定位要恢复的 Change。".into(), String::new(), None, None, started);
+            };
+            let url = remote_url_of(&remotes, &remote);
+            let task = host::begin_task("恢复 Gerrit Change", true);
+            task.report(0, Some(2), Some("正在查询并恢复 Change…"));
+            let result = match precheck::query_changes(&url, std::slice::from_ref(&cid), &mut |_| true) {
+                Ok(list) => match precheck::find_for_target(&list, &cid, &built.branch) {
+                    Some(c) if c.status == "ABANDONED" => precheck::restore_change(&url, c.number, c.patch_set)
+                        .and_then(|_| precheck::query_changes(&url, std::slice::from_ref(&cid), &mut |_| true))
+                        .and_then(|list| match precheck::find_for_target(&list, &cid, &built.branch) {
+                            Some(c) if c.status == "NEW" => Ok(Some(c.clone())),
+                            other => Err(format!("恢复命令已执行，但 Change 状态仍为 {}，请到 Gerrit 网页确认。", other.map(|x| x.status.clone()).unwrap_or_else(|| "未知".into()))),
+                        }),
+                    Some(c) if c.status == "MERGED" => Err(format!("Change #{} 已合并，无法恢复；如仍需提交请换新 Change-Id。", c.number)),
+                    _ => Ok(None),
+                },
+                Err(e) => Err(format!("无法连接 Gerrit 服务端：{e}")),
+            };
+            task.report(2, Some(2), Some("完成"));
+            drop(task);
+            let restored_change = match result {
+                Err(e) => return failed_result(req.id, e, String::new(), None, None, started),
+                Ok(c) => c,
+            };
+            // A restored change whose current patch set already is the commit we
+            // would push: Gerrit answers "no new changes". The change is back in
+            // review, so report that instead of pushing into a certain rejection.
+            if let Some(c) = &restored_change {
+                if !c.current_revision.is_empty() && c.current_revision.eq_ignore_ascii_case(&source_hash) {
+                    self.update_status_item(ctx);
+                    return PushResult {
+                        op: "push-result",
+                        id: req.id,
+                        ok: true,
+                        error: None,
+                        summary: format!("Change #{} 已恢复并处于评审中；本地提交已是其当前补丁集，无需推送。如有新改动请用「Amend 并更新补丁集」。", c.number),
+                        output: String::new(),
+                        links: if c.url.is_empty() { Vec::new() } else { vec![c.url.clone()] },
+                        command: gerrit::command_preview(&remote, &source_hash, &built.destination),
+                        exit_code: None,
+                        duration_ms: now_ms().saturating_sub(started),
+                        destination: Some(built.destination.clone()),
+                        refspec: Some(gerrit::refspec(&source_hash, &built.destination)),
+                        committed: false,
+                        commit_hash: None,
+                        amended: false,
+                    };
+                }
+            }
+        }
+        let source = if new_id_hash.is_some() { "HEAD".to_string() } else { tip.clone().unwrap_or_else(|| "HEAD".to_string()) };
         let spec = gerrit::refspec(&source, &built.destination);
         let command = gerrit::command_preview(&remote, &source, &built.destination);
         let destination = Some(built.destination.clone());
@@ -791,8 +950,13 @@ impl GerritPush {
                 let output = compose_output(&out.stdout, &out.stderr);
                 let links = extract_links(&output);
                 let error = if ok { None } else { Some(friendly_error(&output)) };
+                if !ok {
+                    maybe_post_closed_change(req.id, &repo, &remote, &source, &output, &built.branch);
+                }
                 let summary = if ok {
-                    if links.is_empty() {
+                    if new_id_hash.is_some() {
+                        "已换新 Change-Id 并推送，作为新 Change 提交".to_string()
+                    } else if links.is_empty() {
                         "推送完成".to_string()
                     } else {
                         format!("推送成功，已创建/更新 {} 个 Change", links.len())
@@ -813,9 +977,9 @@ impl GerritPush {
                     duration_ms: now_ms().saturating_sub(started),
                     destination,
                     refspec: Some(spec),
-                    committed: false,
-                    commit_hash: None,
-                    amended: false,
+                    committed: new_id_hash.is_some(),
+                    commit_hash: new_id_hash.clone(),
+                    amended: new_id_hash.is_some(),
                 }
             }
             Err(e) => {
@@ -999,6 +1163,9 @@ impl GerritPush {
                 let output = clip_output(&combined);
                 let links = extract_links(&output);
                 let error = if ok { None } else { Some(friendly_error(&output)) };
+                if !ok {
+                    maybe_post_closed_change(req.id, &repo, &remote, "HEAD", &output, &built.branch);
+                }
                 let summary = if ok {
                     if links.is_empty() {
                         format!("已提交 {short} 并推送到 Gerrit")
@@ -1159,6 +1326,102 @@ impl GerritPush {
             Ok(_) => {}
             Err(e) => return fail(e),
         }
+        let recover = form.recover.as_deref().unwrap_or("").trim().to_string();
+        if !matches!(recover.as_str(), "" | "restore" | "new-id") {
+            return fail(format!("未知的恢复方式 `{recover}`"));
+        }
+        let new_id_flow = recover == "new-id";
+        let remote_url = remote_url_of(&remotes, &remote);
+        let head_change_id = git::change_id_of(&git::head_message(&repo).unwrap_or_default());
+        // Closed-change gate: Gerrit refuses new patch sets of a closed change,
+        // so detect it before rewriting HEAD. Degrades silently when the SSH
+        // channel is unavailable (the push then fails with the server's reason).
+        // The precheck switch skips the gate; an explicit restore still runs.
+        if !new_id_flow && (recover == "restore" || self.precheck_enabled()) {
+            let gate_fail = |message: String, change: Option<&precheck::ChangeInfo>| -> PushResult {
+                if let Some(c) = change {
+                    post(serde_json::json!({ "op": "closed-change", "id": req.id, "change": c }));
+                }
+                PushResult {
+                    op: "push-result",
+                    id: req.id,
+                    ok: false,
+                    error: Some(message.clone()),
+                    summary: message,
+                    output: String::new(),
+                    links: Vec::new(),
+                    // The push never ran: carry the command it would have run
+                    // so the result page shows a plan labelled 未执行 instead
+                    // of an empty shell.
+                    command: gerrit::command_preview(&remote, "HEAD", &built.destination),
+                    exit_code: None,
+                    duration_ms: now_ms().saturating_sub(started),
+                    destination: Some(built.destination.clone()),
+                    refspec: Some(gerrit::refspec("HEAD", &built.destination)),
+                    committed: false,
+                    commit_hash: None,
+                    amended: false,
+                }
+            };
+            match &head_change_id {
+                None => {
+                    if recover == "restore" {
+                        return gate_fail("HEAD 没有 Change-Id，无法定位要恢复的 Change。".into(), None);
+                    }
+                }
+                Some(cid) => {
+                    let gate_task = host::begin_task("Gerrit 预检", true);
+                    let mut gp = |m: &str| {
+                        gate_task.report(0, Some(1), Some(m));
+                        !gate_task.is_cancelled()
+                    };
+                    let queried = precheck::query_changes(&remote_url, std::slice::from_ref(cid), &mut gp);
+                    drop(gate_task);
+                    match queried {
+                        Ok(list) => {
+                            if let Some(c) = precheck::find_for_target(&list, cid, &built.branch) {
+                                if c.status == "MERGED" {
+                                    return gate_fail(
+                                        format!("原 Change #{} 已合并（Merged），修复已进入远端分支，无法再更新补丁集。如仍需提交，请换新 Change-Id 作为新 Change。", c.number),
+                                        Some(c),
+                                    );
+                                }
+                                if c.status == "ABANDONED" {
+                                    if recover == "restore" {
+                                        let task = host::begin_task("恢复 Gerrit Change", true);
+                                        task.report(0, Some(2), Some("正在恢复已废弃的 Change…"));
+                                        let confirm = precheck::restore_change(&remote_url, c.number, c.patch_set).and_then(|_| {
+                                            precheck::query_changes(&remote_url, std::slice::from_ref(cid), &mut |_| true)
+                                        });
+                                        task.report(2, Some(2), Some("完成"));
+                                        drop(task);
+                                        match confirm {
+                                            Ok(list)
+                                                if precheck::find_for_target(&list, cid, &built.branch).map(|x| x.status.as_str()) == Some("NEW") => {}
+                                            Ok(list) => {
+                                                let st = precheck::find_for_target(&list, cid, &built.branch).map(|x| x.status.clone()).unwrap_or_default();
+                                                return gate_fail(format!("恢复命令已执行，但 Change #{} 状态仍为 {st}，请到 Gerrit 网页确认后再试。", c.number), None);
+                                            }
+                                            Err(e) => return gate_fail(format!("恢复 Change #{} 失败：{e}", c.number), None),
+                                        }
+                                    } else {
+                                        return gate_fail(
+                                            format!("原 Change #{} 已废弃（Abandoned），Gerrit 拒收新补丁集。可恢复该 Change 继续更新，或换新 Change-Id 作为新 Change 提交。", c.number),
+                                            Some(c),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            if recover == "restore" {
+                                return gate_fail(format!("无法连接 Gerrit 服务端，恢复失败：{reason}"), None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let destination = Some(built.destination.clone());
         let spec = gerrit::refspec("HEAD", &built.destination);
         let command = gerrit::command_preview(&remote, "HEAD", &built.destination);
@@ -1170,7 +1433,23 @@ impl GerritPush {
             task.report(1, Some(4), Some(message));
             !task.is_cancelled()
         };
-        let outcome = match git::amend_with_worktree(&repo, form.amend_paths.as_deref(), &mut progress) {
+        let amend_result = if new_id_flow {
+            git::amend_new_change_id(&repo, form.amend_paths.as_deref(), &mut progress).map(|o| {
+                let preserved = o.new_change_id.as_deref().map(|id| id != o.old_change_id).unwrap_or(false);
+                git::WorktreeAmendOutcome {
+                    hash: o.hash,
+                    short_hash: o.short_hash,
+                    old_hash: o.old_hash,
+                    output: o.output,
+                    warning: o.warning,
+                    file_count: o.file_count,
+                    change_id_preserved: preserved,
+                }
+            })
+        } else {
+            git::amend_with_worktree(&repo, form.amend_paths.as_deref(), &mut progress)
+        };
+        let outcome = match amend_result {
             Ok(outcome) => outcome,
             Err(failure) => {
                 task.report(0, Some(4), Some("Amend 失败"));
@@ -1216,9 +1495,11 @@ impl GerritPush {
             task.report(4, Some(4), Some("Change-Id 丢失，未推送"));
             drop(task);
             self.update_status_item(ctx);
-            let message = format!(
-                "已 Amend（{old_short} → {short}），但提交信息的 Change-Id 丢失或变化，未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本。可返回修改后重新推送。"
-            );
+            let message = if new_id_flow {
+                format!("已 Amend（{old_short} → {short}），但钩子没有生成新的 Change-Id（或未变化），未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本，且未设置 gerrit.createChangeId=false。")
+            } else {
+                format!("已 Amend（{old_short} → {short}），但提交信息的 Change-Id 丢失或变化，未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本。可返回修改后重新推送。")
+            };
             return PushResult {
                 op: "push-result",
                 id: req.id,
@@ -1256,8 +1537,13 @@ impl GerritPush {
                 let output = clip_output(&combined);
                 let links = extract_links(&output);
                 let error = if ok { None } else { Some(friendly_error(&output)) };
+                if !ok {
+                    maybe_post_closed_change(req.id, &repo, &remote, "HEAD", &output, &built.branch);
+                }
                 let summary = if ok {
-                    if links.is_empty() {
+                    if new_id_flow {
+                        format!("已换新 Change-Id，Amend {short}（并入 {} 个文件）并推送成功，作为新 Change 提交", outcome.file_count)
+                    } else if links.is_empty() {
                         format!("已 Amend {short}（并入 {} 个文件）并推送到 Gerrit", outcome.file_count)
                     } else {
                         format!("已 Amend {short}（并入 {} 个文件），推送成功，已更新 {} 个 Change", outcome.file_count, links.len())
@@ -1303,6 +1589,156 @@ impl GerritPush {
                     amended: true,
                 }
             }
+        }
+    }
+
+    /// Dry-run precheck: local commit facts plus the server state of every
+    /// pushed Change-Id over the remote's SSH channel. Degrades to local-only
+    /// (`server.available = false`) when SSH is unavailable; the page decides
+    /// what to gate, the precheck itself never rewrites anything.
+    fn precheck_response(&mut self, req: &PushReq, ctx: &Invocation) -> serde_json::Value {
+        let fail = |message: String| serde_json::json!({ "op": "precheck-result", "id": req.id, "ok": false, "error": message });
+        let form = &req.form;
+        if !self.precheck_enabled() {
+            return serde_json::json!({
+                "op": "precheck-result", "id": req.id, "ok": true,
+                "server": { "available": false, "reason": "预检已在评审设置中关闭" },
+                "commits": [],
+            });
+        }
+        if self.in_spawn_quarantine() {
+            return serde_json::json!({
+                "op": "precheck-result", "id": req.id, "ok": true,
+                "server": { "available": false, "reason": "设置变更后宿主子进程冷启动窗口内暂不查询，窗口结束后自动预检" },
+                "commits": [],
+            });
+        }
+        // The git reads below spawn children before the SSH query; give the whole
+        // call the background budget so a slow host spawn cannot trap at 5 s.
+        let task = host::begin_task("Gerrit 预检", true);
+        let built = match gerrit::build_ref(form) {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let repo = normalize_root(&form.repo);
+        let remote = form.remote.trim().to_string();
+        if repo.is_empty() {
+            return fail("请选择仓库".into());
+        }
+        if remote.is_empty() {
+            return fail("请选择远端".into());
+        }
+        let Some(project) = ctx.project() else {
+            return fail("没有打开的项目".into());
+        };
+        let repos = discover_repos(&project, &project.root().unwrap_or_default());
+        if !repos.iter().any(|r| same_root(r, &repo)) {
+            return fail("所选仓库不在当前项目中，已拒绝预检。".into());
+        }
+        let remotes = git::remotes(&repo).unwrap_or_default();
+        if !remotes.iter().any(|r| r.name == remote) {
+            return fail(format!("远端 `{remote}` 不存在"));
+        }
+        let url = remote_url_of(&remotes, &remote);
+        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &url) {
+            return fail(reason);
+        }
+        let tip = match gerrit::parse_tip(form.tip.as_deref()) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let base = git::base_commit(&repo, &remote, &built.branch);
+        let commits = match git::log_commits(&repo, base.as_deref(), 100) {
+            Ok(c) => c,
+            Err(e) => return fail(e.to_string()),
+        };
+        // Precheck every listed commit; the page gates by its included range,
+        // so a tip change does not need another server round trip.
+        let _ = &tip;
+        let ids: Vec<String> = commits.iter().filter_map(|c| c.change_id.clone()).collect();
+        let mut progress = |m: &str| {
+            task.report(0, Some(1), Some(m));
+            !task.is_cancelled()
+        };
+        let (queried, reason): (Option<Vec<precheck::ChangeInfo>>, Option<String>) = if ids.is_empty() {
+            (Some(Vec::new()), None)
+        } else {
+            match precheck::query_changes(&url, &ids, &mut progress) {
+                Ok(list) => (Some(list), None),
+                Err(e) => (None, Some(e)),
+            }
+        };
+        task.report(1, Some(1), Some("预检完成"));
+        drop(task);
+        let mut out = Vec::new();
+        for c in &commits {
+            let (verdict, info) = match &c.change_id {
+                None => ("no-change-id", None),
+                Some(id) => match &queried {
+                    None => ("unchecked", None),
+                    Some(list) => {
+                        let ch = precheck::find_for_target(list, id, &built.branch);
+                        (precheck::verdict(ch, &c.hash, &built.branch), ch)
+                    }
+                },
+            };
+            out.push(PrecheckCommit {
+                hash: c.hash.clone(),
+                short_hash: c.short_hash.clone(),
+                subject: c.subject.clone(),
+                change_id: c.change_id.clone(),
+                verdict: verdict.to_string(),
+                status: info.map(|i| i.status.clone()),
+                number: info.map(|i| i.number),
+                url: info.map(|i| i.url.clone()).filter(|u| !u.is_empty()),
+                branch: info.map(|i| i.branch.clone()).filter(|b| !b.is_empty()),
+                patch_set: info.map(|i| i.patch_set).filter(|p| *p > 0),
+            });
+        }
+        serde_json::json!({
+            "op": "precheck-result",
+            "id": req.id,
+            "ok": true,
+            "server": { "available": queried.is_some(), "reason": reason },
+            "target": built.branch,
+            "commits": out,
+        })
+    }
+}
+
+/// One commit's precheck verdict for the dialog.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrecheckCommit {
+    hash: String,
+    short_hash: String,
+    subject: String,
+    change_id: Option<String>,
+    /// new | update | noop | merged | abandoned | branch-mismatch | no-change-id | unchecked
+    verdict: String,
+    /// Server status of the queried change (NEW / MERGED / ABANDONED …); None
+    /// when no change matched or the server was unavailable. Same field name
+    /// as the closed-change payload so one label path serves both messages.
+    status: Option<String>,
+    number: Option<u64>,
+    url: Option<String>,
+    branch: Option<String>,
+    patch_set: Option<u32>,
+}
+
+/// When a push failed because the change is closed, look up which change it
+/// was and tell the page so it can offer the one-click recovery. Best effort:
+/// any failure here simply leaves the plain error message.
+fn maybe_post_closed_change(id: u64, repo: &str, remote: &str, source: &str, output: &str, branch: &str) {
+    if !output.to_lowercase().contains("closed") {
+        return;
+    }
+    let Some(cid) = git::message_of(repo, source).and_then(|m| git::change_id_of(&m)) else { return };
+    let url = remote_url_of(&git::remotes(repo).unwrap_or_default(), remote);
+    let Ok(list) = precheck::query_changes(&url, &[cid.clone()], &mut |_| true) else { return };
+    if let Some(c) = precheck::find_for_target(&list, &cid, branch) {
+        if matches!(c.status.as_str(), "ABANDONED" | "MERGED") {
+            post(serde_json::json!({ "op": "closed-change", "id": id, "change": c }));
         }
     }
 }
@@ -1623,7 +2059,7 @@ fn friendly_error(text: &str) -> String {
         return "认证失败或没有推送权限：请检查 Git 凭据、SSH Key 或远端地址。".into();
     }
     if lower.contains("is closed") || lower.contains("[change closed]") || lower.contains("change is closed") {
-        return "目标 Change 已关闭，无法更新。".into();
+        return "目标 Change 已关闭（已合并或已废弃），无法更新补丁集。".into();
     }
     if lower.contains("non-fast-forward") || lower.contains("fetch first") {
         return "推送被拒绝：远端有更新，请先 pull/rebase 后重试。".into();
@@ -1693,10 +2129,23 @@ impl Plugin for GerritPush {
                 Event::Other { kind, .. } if matches!(kind.as_str(), "file-saved" | "files-changed") => {
                     let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
                 }
+                // The precheck switch lives in Settings › Plugins: tell an open
+                // dialog right away so its row and panels follow without reopen.
+                Event::Other { kind, .. } if kind.as_str() == "settings-changed" => {
+                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled() }));
+                    self.settings_changed_at = now_ms();
+                    let _ = host::schedule(QUARANTINE_TIMER, SPAWN_QUARANTINE_MS);
+                }
                 // A closed window forgets its initialization: the next open
                 // initializes it again on the first focus/caret signal.
                 Event::ProjectClosed(root) => {
                     self.initialized_roots.remove(&root_key(root));
+                }
+                Event::Timer(id) if id == QUARANTINE_TIMER => {
+                    self.update_status_item(ctx);
+                    // An open dialog re-runs its precheck on settings-changed; the window
+                    // just ended, so the deferred server query can run warm now.
+                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled() }));
                 }
                 Event::Timer(id) if id == STATUS_TIMER => self.update_status_item(ctx),
                 Event::Timer(id) if id == STATUS_POLL_TIMER => self.update_status_item(ctx),
@@ -1708,6 +2157,10 @@ impl Plugin for GerritPush {
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "open-push" => {
+                // reveal_view recreates the dialog webview when it was closed; while the
+                // host is busy after a settings change that can exceed the 5 s command
+                // budget, so borrow the background budget like the ready handler does.
+                let _task = host::begin_task("Gerrit Push", false);
                 if ctx.project().is_none() {
                     return Err(Error::Failed("请先打开一个项目".into()));
                 }
@@ -2938,5 +3391,581 @@ mod tests {
         let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
         assert!(messages.iter().any(|m| m.contains("\"id\":55") && m.contains("已不在工作区改动中")), "{messages:?}");
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    /// Abandoned change answering the HEAD Change-Id of the amend-push mock.
+    const SSH_ABANDONED: &str = r#"{"project":"team/proj","branch":"master","id":"I0123456789abcdef0123456789abcdef01234567","number":67589,"status":"ABANDONED","url":"http://gerrit.example.com/c/team/proj/+/67589","currentPatchSet":{"number":1,"revision":"1111111111111111111111111111111111111111"}}
+{"type":"stats","rowCount":1}"#;
+
+    /// Same Change-Id on two branches: merged on master, open on feature-6.7.
+    const TWO_BRANCH: &str = r#"{"project":"team/proj","branch":"master","id":"I0123456789abcdef0123456789abcdef01234567","number":67655,"status":"MERGED","url":"http://gerrit.example.com/c/team/proj/+/67655","currentPatchSet":{"number":1,"revision":"9999999999999999999999999999999999999999"}}
+{"project":"team/proj","branch":"feature-6.7","id":"I0123456789abcdef0123456789abcdef01234567","number":67656,"status":"NEW","url":"http://gerrit.example.com/c/team/proj/+/67656","currentPatchSet":{"number":1,"revision":"8888888888888888888888888888888888888888"}}
+{"type":"stats","rowCount":2}"#;
+
+    /// amend-push mock plus a stateful Gerrit SSH channel: `query` answers
+    /// `ssh_json` until `review --restore` runs, then reports the change NEW.
+    /// `new_id` is the Change-Id the hook "generates" after an amend (None:
+    /// the original id survives, as in the preserve-message flow).
+    fn install_amend_push_ssh_mock(
+        push_status: i32,
+        push_stderr: &str,
+        ssh_json: &str,
+        new_id: Option<&str>,
+        capture: Option<std::rc::Rc<std::cell::RefCell<String>>>,
+    ) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "process:ssh", "storage", "vcs.read", "events"]);
+        host.set_project_root(Some("/work/proj"));
+        let amended = Rc::new(RefCell::new(false));
+        let state = amended.clone();
+        let push_stderr = push_stderr.to_string();
+        let new_id = new_id.map(str::to_string);
+        host.on_process("git", move |args, stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            let done = *state.borrow();
+            if joined.contains("remote -v") {
+                out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains(" push ") {
+                out(push_status, "", &push_stderr)
+            } else if joined.contains("diff HEAD --name-status") {
+                out(0, "M\0src/a.rs\0", "")
+            } else if joined.contains("status --porcelain") {
+                out(0, " M src/a.rs\n?? new.txt\n", "")
+            } else if joined.contains("commit --amend") {
+                if let (Some(text), Some(cap)) = (stdin, capture.as_ref()) {
+                    *cap.borrow_mut() = text.to_string();
+                }
+                *state.borrow_mut() = true;
+                out(0, "[master 3333333] feat: x\n 1 file changed\n", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                if done { out(0, "3333333333333333333333333333333333333333\n", "") } else { out(0, "1111111111111111111111111111111111111111\n", "") }
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "master\n", "")
+            } else if joined.ends_with(" status") {
+                out(0, "On branch master\nChanges not staged for commit:\n  modified: src/a.rs\n", "")
+            } else if joined.contains("rev-parse --verify --quiet MERGE_HEAD") {
+                out(1, "", "")
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("rev-parse --git-path hooks/commit-msg") {
+                out(0, ".git/hooks/commit-msg\n", "")
+            } else if joined.contains("hash-object --no-filters") {
+                out(0, "abcabcabcabcabcabcabcabcabcabcabcabcabca\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.contains(" add ") {
+                out(0, "", "")
+            } else if joined.contains("reset -q HEAD") {
+                out(0, "", "")
+            } else if joined.contains("log -1 --format=%B") {
+                if done {
+                    match &new_id {
+                        Some(id) => out(0, &format!("feat: x\n\nChange-Id: {id}\n"), ""),
+                        None => out(0, "feat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n", ""),
+                    }
+                } else {
+                    out(0, "feat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n", "")
+                }
+            } else if joined.contains("for-each-ref") {
+                out(0, "origin/master\n", "")
+            } else if joined.contains("rev-parse --verify --quiet refs/remotes/") {
+                out(0, "9999999999999999999999999999999999999999\n", "")
+            } else if joined.contains("rev-list --count") {
+                out(0, "1\n", "")
+            } else if joined.contains(" log ") {
+                out(0, "", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        let restored = Rc::new(RefCell::new(false));
+        let rstate = restored.clone();
+        let ssh_json = ssh_json.to_string();
+        host.on_process("ssh", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("--restore") {
+                *rstate.borrow_mut() = true;
+                out(0, "", "")
+            } else if joined.contains("query") {
+                if *rstate.borrow() { out(0, &ssh_json.replace("ABANDONED", "NEW"), "") } else { out(0, &ssh_json, "") }
+            } else {
+                out(1, "", "unexpected ssh call")
+            }
+        });
+        host
+    }
+
+    fn view_texts(host: &openidea_plugin::mock::MockHost) -> Vec<String> {
+        host.view_messages().into_iter().map(|(_, text)| text).collect()
+    }
+
+    #[test]
+    fn amend_push_gate_blocks_abandoned_change_before_amend() {
+        let host = install_amend_push_ssh_mock(0, "", SSH_ABANDONED, None, None);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(AMEND_PUSH_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(result.contains("已废弃"), "{result}");
+        assert!(messages.iter().any(|m| m.contains("\"op\":\"closed-change\"") && m.contains("67589")), "{messages:?}");
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+        // The gate intercepted before git ran: the result still carries the
+        // planned command (labelled 未执行 by the page) and no exit code.
+        assert!(result.contains("\"command\":\"git push"), "{result}");
+        assert!(result.contains("refs/for/"), "{result}");
+        assert!(result.contains("\"exitCode\":null"), "{result}");
+    }
+
+    #[test]
+    fn amend_push_gate_merged_change_offers_new_id_only() {
+        let merged = SSH_ABANDONED.replace("ABANDONED", "MERGED");
+        let host = install_amend_push_ssh_mock(0, "", &merged, None, None);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(AMEND_PUSH_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(result.contains("已合并"), "{result}");
+        assert!(messages.iter().any(|m| m.contains("\"op\":\"closed-change\"") && m.contains("MERGED")), "{messages:?}");
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+        assert!(!host.process_runs().iter().any(|r| r.program == "ssh" && r.args.iter().any(|a| a == "--restore")));
+    }
+
+#[test]
+    fn precheck_prefers_the_change_on_the_target_branch() {
+        // Cherry-pick workflow: same Change-Id merged on master (newer update)
+        // while the feature-6.7 change is still open. Pushing to feature-6.7
+        // updates the open one, so the verdict must not read branch-mismatch.
+        let host = install_precheck_mock(true, TWO_BRANCH);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"precheck","id":72,"form":{"repo":"/work/proj","remote":"origin","target":"feature-6.7"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"verdict\":\"update\""), "{result}");
+        assert!(result.contains("67656"), "{result}");
+        assert!(!result.contains("branch-mismatch"), "{result}");
+    }
+
+    #[test]
+    fn precheck_reports_mismatch_only_without_a_target_branch_change() {
+        let host = install_precheck_mock(true, TWO_BRANCH);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"precheck","id":73,"form":{"repo":"/work/proj","remote":"origin","target":"release"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"verdict\":\"branch-mismatch\""), "{result}");
+        assert!(result.contains("67655"), "{result}");
+    }
+
+    #[test]
+    fn amend_gate_ignores_merged_change_on_another_branch() {
+        let host = install_amend_push_ssh_mock(
+            0,
+            "remote: SUCCESS\nremote:   http://gerrit.example.com/c/team/proj/+/67656 Fix foo\n",
+            TWO_BRANCH,
+            None,
+            None,
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":62,"form":{"repo":"/work/proj","remote":"origin","target":"feature-6.7"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+        assert!(!messages.iter().any(|m| m.contains("\"op\":\"closed-change\"")), "{messages:?}");
+    }
+
+    #[test]
+    fn precheck_switch_off_skips_server_query() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
+        host.set_setting("precheck", "false");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"available\":false"), "{result}");
+        assert!(result.contains("关闭"), "{result}");
+        assert!(!host.process_runs().iter().any(|r| r.program == "ssh"), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn precheck_result_carries_server_status_for_closed_labels() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"verdict\":\"abandoned\""), "{result}");
+        assert!(result.contains("\"status\":\"ABANDONED\""), "{result}");
+    }
+
+    #[test]
+    fn amend_push_precheck_off_skips_closed_gate() {
+        let host = install_amend_push_ssh_mock(
+            0,
+            "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/67589 Fix foo\n",
+            SSH_ABANDONED,
+            None,
+            None,
+        );
+        host.set_setting("precheck", "false");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":60,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+        assert!(!host.process_runs().iter().any(|r| r.program == "ssh"), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn amend_push_precheck_off_still_honors_explicit_restore() {
+        let host = install_amend_push_ssh_mock(
+            0,
+            "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/67589 Fix foo\n",
+            SSH_ABANDONED,
+            None,
+            None,
+        );
+        host.set_setting("precheck", "false");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":61,"form":{"repo":"/work/proj","remote":"origin","target":"master","recover":"restore"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(host.process_runs().iter().any(|r| r.program == "ssh" && r.args.iter().any(|a| a == "--restore")));
+    }
+
+    #[test]
+    fn precheck_setting_defaults_on_and_reads_switch() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        let plugin = GerritPush::default();
+        assert!(plugin.precheck_enabled());
+        host.set_setting("precheck", "false");
+        assert!(!plugin.precheck_enabled());
+        host.set_setting("precheck", "true");
+        assert!(plugin.precheck_enabled());
+    }
+
+    #[test]
+    fn settings_change_quarantine_serves_cached_state_without_spawns() {
+        let host = install_amend_push_ssh_mock(0, "", SSH_ABANDONED, None, None);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
+        let runs_before = host.process_runs().len();
+        host.set_setting("precheck", "false");
+        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
+        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
+        let messages = view_texts(&host);
+        let states: Vec<&String> = messages.iter().filter(|m| m.contains("\"op\":\"state\"")).collect();
+        assert_eq!(states.len(), 2, "{messages:?}");
+        assert!(states[1].contains("\"precheckEnabled\":false"), "{}", states[1]);
+        assert_eq!(host.process_runs().len(), runs_before, "cached ready must not spawn");
+    }
+
+    #[test]
+    fn settings_change_quarantine_pauses_status_refresh() {
+        let host = install_amend_push_ssh_mock(0, "", SSH_ABANDONED, None, None);
+        let mut plugin = GerritPush::default();
+        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
+        let runs_before = host.process_runs().len();
+        plugin.handle_events(&[Event::Timer("gerrit-status".into())], &host.invocation());
+        assert_eq!(host.process_runs().len(), runs_before, "quarantined refresh must not spawn");
+    }
+
+    #[test]
+    fn precheck_defers_server_query_inside_quarantine() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"available\":false"), "{result}");
+        assert!(!host.process_runs().iter().any(|r| r.program == "ssh"), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn quarantine_end_timer_renotifies_open_dialog() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
+        plugin.handle_events(&[Event::Timer("gerrit-quarantine-end".into())], &host.invocation());
+        let messages = view_texts(&host);
+        let notified = messages.iter().filter(|m| m.contains("\"op\":\"settings-changed\"")).count();
+        assert_eq!(notified, 2, "{messages:?}");
+    }
+
+    #[test]
+    fn settings_changed_notifies_open_dialog() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        let changed = || Event::Other { kind: "settings-changed".into(), data: "{}".into() };
+        plugin.handle_events(&[changed()], &host.invocation());
+        let messages = view_texts(&host);
+        assert!(messages.iter().any(|m| m.contains("\"op\":\"settings-changed\"") && m.contains("\"precheck\":true")), "{messages:?}");
+        host.set_setting("precheck", "false");
+        plugin.handle_events(&[changed()], &host.invocation());
+        let messages = view_texts(&host);
+        assert!(messages.iter().any(|m| m.contains("\"op\":\"settings-changed\"") && m.contains("\"precheck\":false")), "{messages:?}");
+    }
+
+    #[test]
+    fn amend_push_restore_recovers_then_amends_and_pushes() {
+        let host = install_amend_push_ssh_mock(
+            0,
+            "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/67589 Fix foo\n",
+            SSH_ABANDONED,
+            None,
+            None,
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":56,"form":{"repo":"/work/proj","remote":"origin","target":"master","recover":"restore"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        let runs = host.process_runs();
+        assert!(runs.iter().any(|r| r.program == "ssh" && r.args.iter().any(|a| a == "--restore")));
+        assert!(runs.iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+        assert!(runs.iter().any(|r| r.args.iter().any(|a| a == "push")));
+    }
+
+    #[test]
+    fn amend_push_new_id_rewrites_change_id_and_pushes_new_change() {
+        let new_id = format!("I{}", "f".repeat(40));
+        let capture = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let host = install_amend_push_ssh_mock(
+            0,
+            "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/67635 Fix foo [NEW]\n",
+            SSH_ABANDONED,
+            Some(&new_id),
+            Some(capture.clone()),
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":57,"form":{"repo":"/work/proj","remote":"origin","target":"master","recover":"new-id","amendPaths":["src/a.rs"]}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(result.contains("新 Change-Id"), "{result}");
+        let sent = capture.borrow().clone();
+        assert!(sent.contains("feat: x"), "{sent}");
+        assert!(!sent.contains("Change-Id:"), "{sent}");
+        assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")));
+    }
+
+    #[test]
+    fn push_new_id_recovery_rewrites_message_only() {
+        let new_id = format!("I{}", "f".repeat(40));
+        let host = install_amend_push_ssh_mock(
+            0,
+            "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/67635 Fix foo [NEW]\n",
+            SSH_ABANDONED,
+            Some(&new_id),
+            None,
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"push","id":58,"form":{"repo":"/work/proj","remote":"origin","target":"master","recover":"new-id"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(result.contains("\"committed\":true"), "{result}");
+        assert!(result.contains("\"amended\":true"), "{result}");
+        // Message-only rewrite: nothing is staged into the commit.
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "add")));
+    }
+
+    #[test]
+    fn push_restore_recovery_restores_then_pushes() {
+        let host = install_amend_push_ssh_mock(
+            0,
+            "remote: SUCCESS\nremote:   https://gerrit.example.com/c/team/proj/+/67589 Fix foo\n",
+            &SSH_ABANDONED.replace("1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"),
+            None,
+            None,
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"push","id":59,"form":{"repo":"/work/proj","remote":"origin","target":"master","recover":"restore"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        let runs = host.process_runs();
+        assert!(runs.iter().any(|r| r.program == "ssh" && r.args.iter().any(|a| a == "--restore")));
+        assert!(!runs.iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+        assert!(runs.iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "push")), "{result} {:?}", runs);
+    }
+
+    #[test]
+    fn restore_with_identical_patch_set_reports_no_push_needed() {
+        let host = install_amend_push_ssh_mock(
+            1,
+            "! [remote rejected] HEAD -> refs/for/master (no new changes)",
+            SSH_ABANDONED,
+            None,
+            None,
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"push","id":62,"form":{"repo":"/work/proj","remote":"origin","target":"master","recover":"restore"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(result.contains("无需推送"), "{result}");
+        assert!(result.contains("\"exitCode\":null"), "{result}");
+        assert!(!host.process_runs().iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "push")), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn closed_push_failure_posts_closed_change() {
+        let host = install_amend_push_ssh_mock(
+            1,
+            "! [remote rejected] HEAD -> refs/for/master (change http://gerrit.example.com/c/team/proj/+/67589 closed)",
+            SSH_ABANDONED,
+            None,
+            None,
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PUSH_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(messages.iter().any(|m| m.contains("\"op\":\"closed-change\"") && m.contains("67589")), "{messages:?}");
+    }
+
+    /// Mock for the precheck op: two listed commits, the first carrying the
+    /// Change-Id answered by the SSH channel, the second without one.
+    fn install_precheck_mock(with_ssh: bool, ssh_json: &str) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let caps: Vec<&str> = if with_ssh {
+            vec!["project.read", "process:git", "process:ssh", "storage", "vcs.read"]
+        } else {
+            vec!["project.read", "process:git", "storage", "vcs.read"]
+        };
+        let host = MockHost::install().with_capabilities(&caps);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("rev-parse --verify --quiet refs/remotes/") {
+                out(1, "", "")
+            } else if joined.contains(" log ") {
+                out(0, "1111111111111111111111111111111111111111\x1f1111111\x1fA\x1fa@x.com\x1f2026-12-22T10:17:01+08:00\x1ffeat: x\x1ffeat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\x1e2222222222222222222222222222222222222222\x1f2222222\x1fB\x1fb@x.com\x1f2026-12-22T09:00:00+08:00\x1ffeat: y\x1ffeat: y\x1e", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        if with_ssh {
+            let ssh_json = ssh_json.to_string();
+            host.on_process("ssh", move |args, _stdin| {
+                let joined = args.join(" ");
+                if joined.contains("query") {
+                    Ok(ProcessOutput { status: Some(0), stdout: ssh_json.clone(), stderr: String::new() })
+                } else {
+                    Ok(ProcessOutput { status: Some(1), stdout: String::new(), stderr: "unexpected ssh call".into() })
+                }
+            });
+        }
+        host
+    }
+
+    const PRECHECK_MSG: &str = r#"{"op":"precheck","id":70,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#;
+
+    #[test]
+    fn precheck_reports_abandoned_and_missing_id() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(result.contains("\"available\":true"), "{result}");
+        assert!(result.contains("\"verdict\":\"abandoned\""), "{result}");
+        assert!(result.contains("\"verdict\":\"no-change-id\""), "{result}");
+        assert!(result.contains("67589"), "{result}");
+        assert!(host.process_runs().iter().any(|r| r.program == "ssh" && r.args.iter().any(|a| a == "query")));
+    }
+
+    #[test]
+    fn precheck_degrades_without_ssh_grant() {
+        let host = install_precheck_mock(false, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(result.contains("\"available\":false"), "{result}");
+        assert!(result.contains("\"verdict\":\"unchecked\""), "{result}");
+        assert!(result.contains("\"verdict\":\"no-change-id\""), "{result}");
+    }
+
+    #[test]
+    fn precheck_marks_noop_when_revision_matches() {
+        let json = SSH_ABANDONED.replace("ABANDONED", "NEW");
+        let host = install_precheck_mock(true, &json);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"verdict\":\"noop\""), "{result}");
+    }
+
+    #[test]
+    fn precheck_marks_update_when_revision_differs() {
+        let json = SSH_ABANDONED.replace("ABANDONED", "NEW").replace("1111111111111111111111111111111111111111", "9999999999999999999999999999999999999999");
+        let host = install_precheck_mock(true, &json);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"verdict\":\"update\""), "{result}");
     }
 }

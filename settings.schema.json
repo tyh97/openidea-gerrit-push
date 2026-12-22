@@ -1,0 +1,10 @@
+{
+  "properties": {
+    "precheck": {
+      "type": "boolean",
+      "title": "推送前预检（Dry-run，通过 SSH 查询 Gerrit 状态）",
+      "description": "推送窗口打开后自动查询每个将推送 Change-Id 的服务端状态，逐条标注新建 / 更新补丁集 / 已合并 / 已废弃 / 分支不符；发现已关闭 Change 提前禁用推送并给出恢复 / 换新 Change-Id 一键入口，Amend 并更新补丁集前也做 closed 拦截。关闭后跳过这些服务端查询与拦截、直接推送以加快速度；已关闭 Change 仍会在推送失败后给出处理入口，显式点「恢复 Change 并…」仍会执行恢复。需要可选 process:ssh 权限；拒绝或 SSH 不可用时自动降级为仅本地检查。开关变化会立即同步到已打开的推送窗口。",
+      "default": true
+    }
+  }
+}

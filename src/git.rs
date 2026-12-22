@@ -23,6 +23,8 @@ pub struct CommitInfo {
     pub date: String,
     pub subject: String,
     pub has_change_id: bool,
+    /// The `Change-Id: I…` footer value, when the message carries one.
+    pub change_id: Option<String>,
 }
 
 /// Runs `git -C <repo> <args>` in the invoking project.
@@ -255,7 +257,8 @@ pub fn parse_commits(output: &str) -> Vec<CommitInfo> {
         let subject = parts.next().unwrap_or("").trim().to_string();
         let body = parts.next().unwrap_or("");
         let has_change_id = has_change_id(body);
-        commits.push(CommitInfo { hash, short_hash, author, email, date, subject, has_change_id });
+        let change_id = change_id_of(body);
+        commits.push(CommitInfo { hash, short_hash, author, email, date, subject, has_change_id, change_id });
     }
     commits
 }
@@ -480,6 +483,29 @@ pub fn change_id_of(body: &str) -> Option<String> {
     if has_change_id(&format!("Change-Id: {value}")) { Some(value) } else { None }
 }
 
+/// Full commit message of an arbitrary revision (`git log -1 --format=%B`).
+pub fn message_of(repo: &str, rev: &str) -> Option<String> {
+    let out = git(repo, &["log", "-1", "--format=%B", rev]).ok()?;
+    if out.status == Some(0) { Some(out.stdout) } else { None }
+}
+
+/// The message without its `Change-Id: I…` footer line(s): trailing blank
+/// lines trimmed, one final newline kept, everything else preserved. The
+/// installed commit-msg hook then generates a fresh Change-Id on amend.
+pub fn strip_change_id(message: &str) -> String {
+    let kept: Vec<&str> = message
+        .lines()
+        .filter(|line| {
+            let Some(rest) = line.trim_start().strip_prefix("Change-Id:") else { return true };
+            let v = rest.trim();
+            !(v.len() == 41 && v.starts_with('I') && v[1..].chars().all(|c| c.is_ascii_hexdigit()))
+        })
+        .collect();
+    let mut out = kept.join("\n").trim_end().to_string();
+    out.push('\n');
+    out
+}
+
 /// What `amend_with_worktree` produced: the rewritten HEAD and whether the
 /// original Change-Id survived the commit-msg hook.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -636,6 +662,158 @@ pub fn amend_with_worktree(repo: &str, selected: Option<&[String]>, progress: &m
         warning,
         file_count,
         change_id_preserved: preserved,
+    })
+}
+/// What `amend_new_change_id` produced: the rewritten HEAD and the fresh
+/// Change-Id the commit-msg hook generated (None when it did not).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RewriteOutcome {
+    pub hash: String,
+    pub short_hash: String,
+    pub old_hash: String,
+    pub output: String,
+    pub warning: Option<String>,
+    pub file_count: usize,
+    pub old_change_id: String,
+    pub new_change_id: Option<String>,
+}
+
+/// Amends HEAD so the commit-msg hook generates a NEW Change-Id, turning the
+/// next push into a brand-new Gerrit change: the old `Change-Id:` footer is
+/// stripped from the message (everything else preserved) and the amend reads
+/// it from stdin (`-F -`). `fold` optionally folds checked tracked worktree
+/// changes into the same amend (the amend-push recovery); `None` rewrites
+/// only the message (the plain-push recovery). Uses the same private HEAD-
+/// seeded temporary index, so unrelated staged/worktree content is never
+/// swept in. Refuses detached HEAD, in-progress merge/cherry-pick/rebase/
+/// revert, a missing commit-msg hook, and a HEAD without Change-Id.
+pub fn amend_new_change_id(repo: &str, fold: Option<&[String]>, progress: &mut dyn FnMut(&str) -> bool) -> Result<RewriteOutcome, CommitFailure> {
+    let fail = |message: String| CommitFailure::message(message);
+    let head = head_commit(repo).map_err(|_| fail("仓库还没有任何提交，无法 amend。".into()))?;
+    let branch = current_branch(repo).unwrap_or_default();
+    if branch.is_empty() || branch == "HEAD" {
+        return Err(fail("当前处于分离头指针（detached HEAD）状态，请先切换到分支再换新 Change-Id。".into()));
+    }
+    let status_out = git_with(repo, &args(&["status"]), Some(("LC_ALL", "C")), None);
+    let status_text = match status_out {
+        Ok(out) if out.status == Some(0) => out.stdout,
+        _ => return Err(fail("无法读取仓库状态（git status），已拒绝 amend。".into())),
+    };
+    if status_text.contains("rebase in progress") {
+        return Err(fail("仓库正处于 rebase 过程中，请先完成（git rebase --continue）或中止（git rebase --abort）后再换新 Change-Id。".into()));
+    }
+    if status_text.contains("You are currently cherry-picking") {
+        return Err(fail("仓库正处于 cherry-pick 过程中，请先完成或中止后再换新 Change-Id。".into()));
+    }
+    if status_text.contains("You are currently reverting") {
+        return Err(fail("仓库正处于 revert 过程中，请先完成或中止后再换新 Change-Id。".into()));
+    }
+    if let Ok(out) = git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
+        if out.status == Some(0) {
+            return Err(fail("仓库正处于 merge 过程中，请先完成或中止后再换新 Change-Id。".into()));
+        }
+    }
+    if !commit_msg_hook_installed(repo) {
+        return Err(fail("未检测到 commit-msg 钩子：换新 Change-Id 需要 Gerrit 官方钩子生成新值，请先按提示安装。".into()));
+    }
+    let old_message = head_message(repo).unwrap_or_default();
+    let Some(old_change_id) = change_id_of(&old_message) else {
+        return Err(fail("HEAD 没有 Change-Id，无需换新：请先用「Amend HEAD 补 Change-Id」补齐。".into()));
+    };
+    // Optional fold of checked tracked changes (amend-push recovery). Live
+    // truth, not the dialog's earlier snapshot; same rules as amend_with_worktree.
+    let changes: Vec<TrackedChange> = match fold {
+        None => Vec::new(),
+        Some(picked) => {
+            let live = tracked_changes(repo);
+            for path in picked {
+                if !live.iter().any(|c| &c.path == path) {
+                    return Err(fail(format!("勾选的文件已不在工作区改动中：{path}，请刷新后重新勾选。")));
+                }
+            }
+            let subset: Vec<TrackedChange> = live.into_iter().filter(|c| picked.iter().any(|p| p == &c.path)).collect();
+            if subset.is_empty() {
+                return Err(fail("没有勾选任何要并入 HEAD 的文件。".into()));
+            }
+            subset
+        }
+    };
+    let file_count = changes.len();
+    if !progress("正在准备临时索引…") {
+        return Err(fail("已取消：没有产生提交。".into()));
+    }
+    let git_dir = match git(repo, &["rev-parse", "--absolute-git-dir"]) {
+        Ok(out) if out.status == Some(0) => stdout_trimmed(&out),
+        _ => return Err(fail("无法读取仓库的 Git 目录。".into())),
+    };
+    let index_path = temp_index_path(repo, &git_dir);
+    let env = ("GIT_INDEX_FILE", index_path.as_str());
+    match git_with(repo, &args(&["read-tree", "HEAD"]), Some(env), None) {
+        Ok(out) if out.status == Some(0) => {}
+        Ok(out) => return Err(fail(format!("播种临时索引失败：{}", first_line(&out.stderr).unwrap_or_default()))),
+        Err(e) => return Err(fail(format!("播种临时索引失败：{e}"))),
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for change in &changes {
+        if !safe_rel(&change.path) {
+            return Err(fail(format!("改动路径不安全，已拒绝 amend：{}", change.path)));
+        }
+        paths.push(change.path.clone());
+        if let Some(old) = &change.old_path {
+            if old != &change.path {
+                if !safe_rel(old) {
+                    return Err(fail(format!("改动路径不安全，已拒绝 amend：{old}")));
+                }
+                paths.push(old.clone());
+            }
+        }
+    }
+    let total = paths.len();
+    for (i, chunk) in paths.chunks(80).enumerate() {
+        if !progress(&format!("正在并入工作区改动（{}/{} 个路径）…", i * 80, total)) {
+            return Err(fail("已取消：没有产生提交。".into()));
+        }
+        stage_paths(repo, chunk, env)?;
+    }
+    if !progress("正在换新 Change-Id 并 amend HEAD…") {
+        return Err(fail("已取消：没有产生提交。".into()));
+    }
+    let new_message = strip_change_id(&old_message);
+    let out = git_with(repo, &args(&["commit", "--amend", "-F", "-"]), Some(env), Some(&new_message))
+        .map_err(|e| fail(format!("执行 git commit --amend 失败：{e}")))?;
+    let output = crate::compose_output(&out.stdout, &out.stderr);
+    if out.status != Some(0) {
+        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| "未知原因".into());
+        return Err(CommitFailure { error: format!("amend 失败（Git 或钩子拒绝），HEAD 未变：{reason}"), output });
+    }
+    let new_head = head_commit(repo).map_err(|e| fail(format!("读取新提交失败：{e}")))?;
+    let new_change_id = change_id_of(&head_message(repo).unwrap_or_default());
+    let mut warning = None;
+    if !paths.is_empty() {
+        let mut reset_args = args(&["--literal-pathspecs", "reset", "-q", "HEAD", "--"]);
+        reset_args.extend(paths.iter().cloned());
+        let detail = match git_with(repo, &reset_args, None, None) {
+            Ok(out) if out.status == Some(0) => String::new(),
+            Ok(out) => crate::compose_output(&out.stdout, &out.stderr),
+            Err(e) => e.to_string(),
+        };
+        if !detail.trim().is_empty() {
+            warning = Some(format!(
+                "已 amend，但同步真实索引失败（{}）。这些文件可能仍显示为已暂存，请执行 git reset 修正。",
+                first_line(&detail).unwrap_or_else(|| "git reset 失败".into())
+            ));
+        }
+    }
+    Ok(RewriteOutcome {
+        short_hash: new_head.chars().take(7).collect(),
+        hash: new_head,
+        old_hash: head,
+        output,
+        warning,
+        file_count,
+        old_change_id,
+        new_change_id,
     })
 }
 /// What a successful `commit_draft` created.
@@ -1633,5 +1811,157 @@ mod tests {
         let err = amend_with_worktree("/work/proj", Some(&[]), &mut |_| true).unwrap_err();
         assert!(err.error.contains("没有勾选"), "{}", err.error);
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    /// Mock git for the new-Change-Id rewrite flow; captures the message
+    /// handed to `git commit --amend -F -` and flips HEAD answers after amend.
+    struct RewriteMockCfg {
+        hook: bool,
+        detached: bool,
+        head_has_id: bool,
+        new_id: String,
+        commit_fails: bool,
+    }
+    impl Default for RewriteMockCfg {
+        fn default() -> Self {
+            Self { hook: true, detached: false, head_has_id: true, new_id: format!("I{}", "f".repeat(40)), commit_fails: false }
+        }
+    }
+    fn install_rewrite_mock(cfg: RewriteMockCfg, capture: Option<std::rc::Rc<std::cell::RefCell<String>>>) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git"]);
+        host.set_project_root(Some("/work/proj"));
+        let amended = Rc::new(RefCell::new(false));
+        let state = amended.clone();
+        host.on_process("git", move |args, stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            let done = *state.borrow();
+            if joined.contains("commit --amend") {
+                if let (Some(text), Some(cap)) = (stdin, capture.as_ref()) {
+                    *cap.borrow_mut() = text.to_string();
+                }
+                if cfg.commit_fails {
+                    out(1, "", "pre-commit hook failed")
+                } else {
+                    *state.borrow_mut() = true;
+                    out(0, "[master 3333333] feat: x\n 1 file changed\n", "")
+                }
+            } else if joined.contains("rev-parse --verify HEAD") {
+                if done { out(0, "3333333333333333333333333333333333333333\n", "") } else { out(0, "1111111111111111111111111111111111111111\n", "") }
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, if cfg.detached { "HEAD\n" } else { "master\n" }, "")
+            } else if joined.ends_with(" status") {
+                out(0, "On branch master\nnothing to commit, working tree clean\n", "")
+            } else if joined.contains("rev-parse --verify --quiet MERGE_HEAD") {
+                out(1, "", "")
+            } else if joined.contains("rev-parse --git-path hooks/commit-msg") {
+                out(0, ".git/hooks/commit-msg\n", "")
+            } else if joined.contains("hash-object --no-filters") {
+                if cfg.hook { out(0, "abcabcabcabcabcabcabcabcabcabcabcabcabca\n", "") } else { out(128, "", "fatal: could not open") }
+            } else if joined.contains("log -1 --format=%B") {
+                if done {
+                    if cfg.new_id.is_empty() { out(0, "feat: x\n", "") } else { out(0, &format!("feat: x\n\nChange-Id: {}\n", cfg.new_id), "") }
+                } else if cfg.head_has_id {
+                    out(0, "feat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n", "")
+                } else {
+                    out(0, "feat: x\n", "")
+                }
+            } else if joined.contains("rev-parse --absolute-git-dir") {
+                out(0, "/work/proj/.git\n", "")
+            } else if joined.contains("read-tree HEAD") {
+                out(0, "", "")
+            } else if joined.contains("diff HEAD --name-status") {
+                out(0, "M\0src/a.rs\0M\0src/b.rs\0", "")
+            } else if joined.contains(" add ") {
+                out(0, "", "")
+            } else if joined.contains("reset -q HEAD") {
+                out(0, "", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+    #[test]
+    fn strip_change_id_removes_footer_and_keeps_the_rest() {
+        let msg = "feat: x\n\nbody line\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\n";
+        assert_eq!(strip_change_id(msg), "feat: x\n\nbody line\n");
+        assert_eq!(strip_change_id("feat: x\n"), "feat: x\n");
+        // Not a valid footer: kept.
+        assert_eq!(strip_change_id("feat: x\n\nChange-Id: oops\n"), "feat: x\n\nChange-Id: oops\n");
+    }
+
+    #[test]
+    fn rewrite_sends_message_without_change_id_via_stdin() {
+        let capture = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let host = install_rewrite_mock(RewriteMockCfg::default(), Some(capture.clone()));
+        let outcome = amend_new_change_id("/work/proj", None, &mut |_| true).expect("rewrite ok");
+        assert_eq!(outcome.file_count, 0);
+        assert_eq!(outcome.old_change_id, "I0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(outcome.new_change_id.as_deref(), Some(format!("I{}", "f".repeat(40)).as_str()));
+        let sent = capture.borrow().clone();
+        assert!(sent.contains("feat: x"), "{sent}");
+        assert!(!sent.contains("Change-Id:"), "{sent}");
+        let runs = host.process_runs();
+        assert!(!runs.iter().any(|r| r.args.iter().any(|a| a == "add")));
+        let commit = runs.iter().find(|r| r.args.iter().any(|a| a == "--amend")).expect("amend ran");
+        assert!(commit.args.iter().any(|a| a == "-F"));
+        assert!(commit.env.iter().any(|(k, v)| k == "GIT_INDEX_FILE" && v.contains("openidea-gerrit-push-")));
+    }
+
+    #[test]
+    fn rewrite_folds_only_checked_paths() {
+        let host = install_rewrite_mock(RewriteMockCfg::default(), None);
+        let outcome = amend_new_change_id("/work/proj", Some(&["src/a.rs".to_string()]), &mut |_| true).expect("rewrite ok");
+        assert_eq!(outcome.file_count, 1);
+        let add = host.process_runs().into_iter().find(|r| r.args.iter().any(|a| a == "add")).expect("add ran");
+        assert!(add.args.iter().any(|a| a == "src/a.rs"));
+        assert!(!add.args.iter().any(|a| a == "src/b.rs"));
+    }
+
+    #[test]
+    fn rewrite_refuses_stale_checked_path() {
+        let host = install_rewrite_mock(RewriteMockCfg::default(), None);
+        let err = amend_new_change_id("/work/proj", Some(&["src/gone.rs".to_string()]), &mut |_| true).unwrap_err();
+        assert!(err.error.contains("已不在工作区改动中"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn rewrite_refuses_without_hook() {
+        let host = install_rewrite_mock(RewriteMockCfg { hook: false, ..Default::default() }, None);
+        let err = amend_new_change_id("/work/proj", None, &mut |_| true).unwrap_err();
+        assert!(err.error.contains("commit-msg 钩子"), "{}", err.error);
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
+    }
+
+    #[test]
+    fn rewrite_refuses_head_without_change_id() {
+        let _host = install_rewrite_mock(RewriteMockCfg { head_has_id: false, ..Default::default() }, None);
+        let err = amend_new_change_id("/work/proj", None, &mut |_| true).unwrap_err();
+        assert!(err.error.contains("没有 Change-Id"), "{}", err.error);
+    }
+
+    #[test]
+    fn rewrite_refuses_detached_head() {
+        let _host = install_rewrite_mock(RewriteMockCfg { detached: true, ..Default::default() }, None);
+        let err = amend_new_change_id("/work/proj", None, &mut |_| true).unwrap_err();
+        assert!(err.error.contains("分离头指针"), "{}", err.error);
+    }
+
+    #[test]
+    fn rewrite_reports_when_hook_generates_nothing() {
+        let host = install_rewrite_mock(RewriteMockCfg { new_id: String::new(), ..Default::default() }, None);
+        let outcome = amend_new_change_id("/work/proj", None, &mut |_| true).expect("amend itself ok");
+        assert!(outcome.new_change_id.is_none());
+        assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
     }
 }

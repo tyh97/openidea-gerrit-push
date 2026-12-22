@@ -48,9 +48,11 @@
     resultTitle: $("resultTitle"),
     resultSubtitle: $("resultSubtitle"),
     resultCommand: $("resultCommand"),
+    resultCmdLabel: $("resultCmdLabel"),
     resultLinksBlock: $("resultLinksBlock"),
     resultLinks: $("resultLinks"),
     resultOutput: $("resultOutput"),
+    resultOutputLabel: $("resultOutputLabel"),
     btnCopyResultCmd: $("btnCopyResultCmd"),
     btnCopyOutput: $("btnCopyOutput"),
     toast: $("toast"),
@@ -79,10 +81,27 @@
     amendConfirm: false,
     amendPushing: false,
     amendSel: null,
+    precheck: null,
+    precheckRunning: false,
+    precheckSeq: 0,
+    closedChange: null,
+    lastAmendPaths: null,
+    lastPushOp: "push",
+    intercept: false,
   };
 
   let previewTimer = 0;
   let toastTimer = 0;
+  let precheckTimer = 0;
+
+  const VERDICT_LABELS = {
+    new: "新建 Change",
+    update: "更新补丁集",
+    noop: "已是最新补丁集",
+    merged: "已合并",
+    abandoned: "已废弃",
+    "branch-mismatch": "分支不符",
+  };
 
   // ---------------------------------------------------------------- helpers
 
@@ -312,6 +331,8 @@
     el.commitsNotice.innerHTML = "";
     const oldPanel = el.commitsCard.querySelector(".amend-confirm");
     if (oldPanel) oldPanel.remove();
+    const oldRecover = el.commitsCard.querySelector(".recover-panel");
+    if (oldRecover) oldRecover.remove();
     if (s.amendConfirm && !canAmendPush()) {
       s.amendConfirm = false;
       s.amendSel = null;
@@ -493,6 +514,27 @@
       el.commitsNotice.appendChild(box);
     }
 
+    // Dry-run precheck row + closed-change recovery (server state via SSH).
+    if (commits.length && !s.amendConfirm) {
+      el.commitsNotice.appendChild(precheckRow());
+      const closed = closedIncluded();
+      // Closed changes raise no panel inside the form any more: clicking push
+      // opens the second-level handling page (enterIntercept). Counts/badges
+      // still follow the range the push would actually carry.
+      const tipCommit = (commitMode ? commits : includedCommits())[0];
+      const older = closed.filter((c) => !tipCommit || c.hash !== tipCommit.hash);
+      if (older.length) {
+        el.commitsNotice.appendChild(
+          noticeNode(
+            "warn",
+            older.length + " 个更早的提交对应的 Change 已废弃：" +
+              older.map((c) => "#" + c.number + "（已废弃）").join("、") +
+              "。点击「推送到 Gerrit」可在处理页恢复或换新 Change-Id。"
+          )
+        );
+      }
+    }
+
     if (commits.length) {
       const aheadTotal = sel.aheadCount || commits.length;
       let summary = commitMode
@@ -539,7 +581,12 @@
       meta.textContent = shortHash(commit.hash) + " · " + (commit.author || "") + " · " + formatDate(commit.date);
       meta.title = commit.hash + (commit.email ? " · " + commit.email : "");
       main.appendChild(subject);
-      main.appendChild(meta);
+      // Second line: meta left, verdict badges right in one horizontal row,
+      // so each commit costs two lines instead of a tall badge column.
+      const line2 = document.createElement("div");
+      line2.className = "commit-line2";
+      line2.appendChild(meta);
+      main.appendChild(line2);
 
       const badges = document.createElement("div");
       badges.className = "commit-badges";
@@ -553,10 +600,27 @@
       cid.className = "badge " + (commit.hasChangeId ? "ok" : "missing");
       cid.textContent = commit.hasChangeId ? "Change-Id ✓" : "缺少 Change-Id";
       badges.appendChild(cid);
+      const verdict = verdictOf(commit.hash);
+      if (verdict && VERDICT_LABELS[verdict]) {
+        const vb = document.createElement("span");
+        vb.className = "badge verdict-" + verdict;
+        vb.textContent = VERDICT_LABELS[verdict];
+        const info = precheckInfoOf(commit.hash);
+        if (info && verdict === "branch-mismatch") {
+          const kind = closedKind(info);
+          const stLabel = kind === "merged" ? "已合并" : kind === "abandoned" ? "已废弃" : "评审中";
+          vb.title = "该提交的 Change-Id 在 Gerrit 上有 Change #" + info.number + "（分支 " + info.branch + "，" + stLabel + "），但目标分支 " + normalizeTargetLabel(el.targetInput.value) + " 上还没有对应 Change（常见于 cherry-pick 跨分支）：推送会在目标分支新建一个 Change，不会更新分支 " + info.branch + " 上的那个。";
+        } else if (info && verdict === "merged") {
+          vb.title = "原 Change #" + info.number + " 已合并进分支 " + info.branch + "：该提交已在远端分支历史中，推送时 Gerrit 会自动跳过（本地远端引用未刷新时仍会列在这里）。";
+        } else if (info && verdict === "abandoned") {
+          vb.title = "原 Change #" + info.number + " 已废弃，Gerrit 拒收新补丁集；点击「推送到 Gerrit」进入处理页恢复或换新。";
+        }
+        badges.appendChild(vb);
+      }
 
+      line2.appendChild(badges);
       row.appendChild(radio);
       row.appendChild(main);
-      row.appendChild(badges);
       el.commitList.appendChild(row);
     });
   }
@@ -699,6 +763,9 @@
     s.amendConfirm = false;
     s.amendSel = null;
     s.pushId += 1;
+    s.lastAmendPaths = paths;
+    s.lastPushOp = "amend-push";
+    s.closedChange = null;
     renderCommits();
     updatePushEnabled();
     const form = collectForm();
@@ -766,7 +833,10 @@
       const inc = includedCommits();
       if (!inc.length) disabled = true;
       else if (inc.some((c) => !c.hasChangeId) && !s.allowMissing) disabled = true;
+      if (precheckAllNoop()) disabled = true;
     }
+    // Closed changes no longer disable push: clicking it opens the
+    // second-level handling page (recover / re-precheck / push again).
     el.btnPush.disabled = disabled;
     el.btnPush.classList.toggle("busy", s.pushing);
     if (s.pushing) el.btnPush.textContent = s.amendPushing ? "Amend 并推送中…" : commitMode ? "提交并推送中…" : "推送中…";
@@ -781,6 +851,19 @@
       setStatus("请勾选要并入 HEAD 的文件并核对清单，确认后推送新补丁集", "");
     } else if (s.sel.pushBlocked) {
       setStatus(s.sel.pushBlocked, "error");
+    } else if (s.intercept) {
+      // On the handling page the footer describes the page state, not the
+      // form-level "click push to enter" hint (which would be redundant).
+      const c = closedIncluded();
+      if (c.length) {
+        setStatus("已拦截：原 Change #" + c[0].number + (closedKind(c[0]) === "abandoned" ? " 已废弃" : " 已合并") + "，请在上方处理后再推送", "error");
+      } else {
+        setStatus("预检通过，可以推送", "ok");
+      }
+    } else if (precheckAllNoop()) {
+      setStatus("将推送的提交已是各自 Change 的最新补丁集，无需推送；有新改动请用「Amend 并更新补丁集」", "");
+    } else if (closedIncluded().length) {
+      setStatus(closedIncluded().length + " 个将推送的 Change 已废弃（Abandoned），点击「推送到 Gerrit」进入处理页", "error");
     } else if (commitMode && pending && pending.warning) {
       setStatus(pending.warning, "error");
     } else if (s.preview.error) {
@@ -891,6 +974,12 @@
     s.amendSel = null;
     s.amendPushing = false;
     s.amendId += 1;
+    s.precheck = null;
+    s.precheckRunning = false;
+    s.precheckSeq += 1;
+    s.closedChange = null;
+    s.intercept = false;
+    s.lastAmendPaths = null;
     // Invalidate any refresh still in flight so its state cannot replace init.
     s.activeRefreshId = -1;
     document.body.classList.remove("result-mode");
@@ -1005,6 +1094,7 @@
 
     renderAll();
     requestPreview();
+    schedulePrecheck();
   }
 
   function refreshState(selection) {
@@ -1049,12 +1139,324 @@
     }
   }
 
+  // ---------------------------------------------------------------- precheck
+
+  function schedulePrecheck() {
+    clearTimeout(precheckTimer);
+    precheckTimer = setTimeout(sendPrecheck, 250);
+  }
+
+  function sendPrecheck() {
+    if (!s.sel || s.sel.fatal || s.fatal) return;
+    if (s.sel && s.sel.precheckEnabled === false) return;
+    if (!((s.sel.commits || []).length)) {
+      s.precheck = null;
+      s.precheckRunning = false;
+      renderCommits();
+      updatePushEnabled();
+      return;
+    }
+    s.precheckSeq += 1;
+    s.precheckRunning = true;
+    renderCommits();
+    send({ op: "precheck", id: s.precheckSeq, form: collectForm() });
+  }
+
+  function onPrecheck(msg) {
+    if (msg.id !== s.precheckSeq) return;
+    s.precheckRunning = false;
+    s.precheck = msg.ok ? msg : { ok: false, error: msg.error || "预检失败", server: { available: false }, commits: [] };
+    renderCommits();
+    updatePushEnabled();
+    if (s.intercept) refreshIntercept();
+  }
+
+  function precheckInfoOf(hash) {
+    const p = s.precheck;
+    if (!p || !p.ok || !p.server || !p.server.available) return null;
+    return (p.commits || []).find((c) => c.hash === hash) || null;
+  }
+
+  function verdictOf(hash) {
+    const info = precheckInfoOf(hash);
+    return info ? info.verdict : null;
+  }
+
+  function closedIncluded() {
+    if (!s.sel) return [];
+    const inc = s.mode === "commit" ? (s.sel.commits || []) : includedCommits();
+    const out = [];
+    for (const c of inc) {
+      const info = precheckInfoOf(c.hash);
+      // Merged into the target branch is skipped by Gerrit on push (and merged
+      // elsewhere now reads branch-mismatch), so only abandoned needs handling.
+      if (info && info.verdict === "abandoned") out.push(info);
+    }
+    return out;
+  }
+
+  // Precheck rows carry `verdict`; backend closed-change payloads carry the
+  // server `status`. Normalize both so panels, labels and the footer read one
+  // kind instead of guessing from a field the other message kind lacks.
+  function closedKind(c) {
+    if (!c) return null;
+    if (c.verdict === "abandoned" || c.status === "ABANDONED") return "abandoned";
+    if (c.verdict === "merged" || c.status === "MERGED") return "merged";
+    return null;
+  }
+
+  // Every commit the push would carry is already the current patch set of
+  // its change: Gerrit would reject with "no new changes", so say so instead
+  // of letting the push button walk into a certain failure.
+  function precheckAllNoop() {
+    const p = s.precheck;
+    if (!p || !p.ok || !p.server || !p.server.available) return false;
+    if (s.sel && s.sel.precheckEnabled === false) return false;
+    const inc = s.mode === "commit" ? (s.sel.commits || []) : includedCommits();
+    if (!inc.length) return false;
+    return inc.every((c) => { const info = precheckInfoOf(c.hash); return !!info && info.verdict === "noop"; });
+  }
+
+  function precheckRow() {
+    const row = document.createElement("div");
+    row.className = "precheck-row";
+    const label = document.createElement("span");
+    label.className = "precheck-label";
+    const p = s.precheck;
+    const off = !!(s.sel && s.sel.precheckEnabled === false);
+    if (off) {
+      label.textContent = "预检：已关闭（跳过服务端查询，设置 › 插件 › Gerrit Push 中可开启）";
+    } else if (s.precheckRunning) {
+      label.textContent = "预检：正在查询 Gerrit 服务端状态…";
+    } else if (!p) {
+      label.textContent = "预检：尚未执行";
+    } else if (!p.ok) {
+      label.textContent = "预检失败：" + (p.error || "");
+    } else if (!p.server || !p.server.available) {
+      label.textContent = "服务端预检不可用：" + ((p.server && p.server.reason) || "未知原因") + "（不影响推送）";
+    } else {
+      const list = p.commits || [];
+      // Count only the commits the push would actually carry, so the summary
+      // matches 将推送 N 个提交 after the tip selection excludes some.
+      const incHashes = new Set((s.mode === "commit" ? (s.sel.commits || []) : includedCommits()).map((c) => c.hash));
+      const scoped = list.filter((c) => incHashes.has(c.hash));
+      const count = (v) => scoped.filter((c) => c.verdict === v).length;
+      let text = "预检：新建 " + count("new") + " · 更新补丁集 " + count("update");
+      if (count("noop")) text += " · 已是最新 " + count("noop");
+      if (count("abandoned")) text += " · 已废弃 " + count("abandoned");
+      if (count("merged")) text += " · 已合并 " + count("merged") + "（推送自动跳过）";
+      if (count("branch-mismatch")) text += " · 分支不符 " + count("branch-mismatch");
+      label.textContent = text;
+      if (count("abandoned") + count("branch-mismatch")) {
+        label.className += " warn";
+        label.title = "已废弃＝Gerrit 拒收新补丁集，点击推送进入处理页恢复或换新；已合并＝提交已在目标分支远端历史中，推送时 Gerrit 自动跳过；分支不符＝该 Change-Id 在其它分支有 Change（含 cherry-pick 后在它分支已合并或已废弃）、但目标分支上还没有，推送会在目标分支新建 Change；目标分支上已有同 Change-Id 的 Change 时优先按它判定。";
+      }
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "link-btn";
+    btn.textContent = s.precheckRunning ? "预检中…" : "重新预检";
+    btn.disabled = s.precheckRunning || s.pushing;
+    btn.classList.toggle("hidden", off);
+    btn.title = "通过 SSH 查询每个 Change-Id 在 Gerrit 上的状态（需要 process:ssh 权限）";
+    btn.addEventListener("click", sendPrecheck);
+    row.appendChild(label);
+    row.appendChild(btn);
+    return row;
+  }
+
+  function recoverPanel(change, op, paths, allowNewId = true) {
+    const panel = document.createElement("div");
+    panel.className = "recover-panel";
+    const abandoned = closedKind(change) === "abandoned";
+    const titleRow = document.createElement("div");
+    titleRow.className = "recover-title-row";
+    const title = document.createElement("div");
+    title.className = "recover-title";
+    title.textContent = "原 Change #" + change.number + (abandoned ? " 已废弃（Abandoned）" : " 已合并（Merged）");
+    titleRow.appendChild(title);
+    if (change.url) {
+      const code = document.createElement("code");
+      code.textContent = change.url;
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "link-btn";
+      copy.textContent = "复制";
+      copy.addEventListener("click", () => copyText(change.url));
+      titleRow.appendChild(code);
+      titleRow.appendChild(copy);
+    }
+    panel.appendChild(titleRow);
+    const sub = document.createElement("div");
+    sub.className = "recover-sub";
+    sub.textContent = (abandoned
+      ? "Gerrit 拒收已关闭 Change 的新补丁集。可恢复该 Change 后继续更新，或换新 Change-Id 作为新 Change 提交。"
+      : "修复已进入远端分支，无法再更新补丁集。如仍需提交，请换新 Change-Id 作为新 Change。")
+      + (allowNewId ? "" : "（换新 Change-Id 只重写 HEAD：请把「推送至此」选回最新提交）");
+    panel.appendChild(sub);
+    const actions = document.createElement("div");
+    actions.className = "amend-confirm-actions";
+    if (abandoned) {
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.className = "btn primary";
+      restore.textContent = op === "amend-push" ? "恢复 Change 并更新补丁集" : "恢复 Change 并继续推送";
+      restore.disabled = s.pushing;
+      restore.title = "gerrit review --restore 恢复该 Change，确认重新打开后继续推送";
+      restore.addEventListener("click", () => doRecover("restore", op, paths));
+      actions.appendChild(restore);
+    }
+    const newId = document.createElement("button");
+    newId.type = "button";
+    newId.className = "btn";
+    newId.textContent = "换新 Change-Id，提交为新 Change";
+    newId.disabled = s.pushing || !allowNewId;
+    newId.title = allowNewId
+      ? "amend 去掉旧 Change-Id，由 commit-msg 钩子生成新值，推送后创建全新 Change"
+      : "换新 Change-Id 只重写 HEAD（最新提交）：请把「推送至此」选回最新提交后再试";
+    newId.addEventListener("click", () => doRecover("new-id", op, paths));
+    actions.appendChild(newId);
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn";
+    cancel.textContent = "取消";
+    cancel.addEventListener("click", () => panel.remove());
+    actions.appendChild(cancel);
+    panel.appendChild(actions);
+    return panel;
+  }
+
+  function doRecover(mode, op, paths) {
+    if (s.pushing || !s.sel) return;
+    s.pushing = true;
+    s.amendPushing = op === "amend-push";
+    s.pushId += 1;
+    s.lastPushOp = op;
+    s.closedChange = null;
+    const form = collectForm();
+    form.recover = mode;
+    if (op === "amend-push" && paths) form.amendPaths = paths;
+    setStatus(mode === "restore" ? "正在恢复 Change 并推送…" : "正在换新 Change-Id 并推送…", "");
+    send({ op: op, id: s.pushId, form: form });
+  }
+
+  function onClosedChange(msg) {
+    s.closedChange = msg;
+  }
+
+  // The precheck switch lives in Settings › Plugins; the backend pushes its new
+  // value so an open dialog follows without being reopened.
+  function onSettingsChanged(msg) {
+    if (!s.sel) return;
+    s.sel.precheckEnabled = msg.precheck !== false;
+    if (s.sel.precheckEnabled) {
+      schedulePrecheck();
+    } else {
+      // Invalidate any query in flight and drop server verdicts so panels,
+      // badges and the push gate all fall back to local-only checks.
+      s.precheckSeq += 1;
+      s.precheck = null;
+      s.precheckRunning = false;
+    }
+    renderCommits();
+    updatePushEnabled();
+    if (s.intercept) refreshIntercept();
+  }
+
   // ---------------------------------------------------------------- push
+
+  function closedChangeText(c) {
+    return closedKind(c) === "abandoned"
+      ? "原 Change #" + c.number + " 已废弃（Abandoned），Gerrit 拒收新补丁集。可恢复该 Change 继续更新，或换新 Change-Id 作为新 Change 提交。"
+      : "原 Change #" + c.number + " 已合并（Merged），修复已进入远端分支，无法再更新补丁集。如仍需提交，请换新 Change-Id 作为新 Change。";
+  }
+
+  function headIsTip() {
+    return !s.sel || !(s.sel.commits || []).length || !s.tip || s.tip === s.sel.commits[0].hash;
+  }
+
+  // Second-level handling page: pushing with a closed Change in range lands
+  // here instead of calling git; recovery, re-precheck and re-push live on
+  // this page so the form stays uncluttered.
+  function enterIntercept(change) {
+    s.pushId += 1;
+    s.lastPushOp = "push";
+    s.closedChange = { id: s.pushId, change: change };
+    const text = closedChangeText(change);
+    onPushResult({
+      op: "push-result", id: s.pushId, ok: false, error: text, summary: text,
+      output: "", links: [], command: s.preview.command || "", exitCode: null,
+      durationMs: 0, destination: s.preview.destination || null,
+      refspec: null, committed: false, commitHash: null, amended: false,
+    });
+    s.intercept = true;
+    refreshIntercept();
+  }
+
+  function refreshIntercept() {
+    if (!s.intercept) return;
+    const closed = closedIncluded();
+    for (const sel of [".recover-panel", ".precheck-row", ".intercept-note"]) {
+      const old = el.resultView.querySelector(sel);
+      if (old) old.remove();
+    }
+    const head = el.resultView.querySelector(".result-head");
+    const anchor = head && head.nextSibling ? head.nextSibling : null;
+    const put = (node) => { if (anchor) el.resultView.insertBefore(node, anchor); else el.resultView.appendChild(node); };
+    if (closed.length) {
+      s.closedChange = { id: s.pushId, change: closed[0] };
+      put(recoverPanel(closed[0], "push", null, headIsTip()));
+      el.resultSubtitle.textContent = closedChangeText(closed[0]);
+    } else {
+      const note = document.createElement("div");
+      note.className = "notice info intercept-note";
+      const icon = document.createElement("span");
+      icon.className = "notice-icon";
+      icon.textContent = "i";
+      const body = document.createElement("span");
+      body.textContent = precheckAllNoop()
+        ? "预检通过：将推送的提交已是各自 Change 的最新补丁集，Gerrit 会以 no new changes 拒收重复推送，无需推送；有新改动请用「Amend 并更新补丁集」。"
+        : "重新预检通过：将推送的 Change 没有已废弃状态，可点击右下角「推送到 Gerrit」继续推送。";
+      note.appendChild(icon);
+      note.appendChild(body);
+      put(note);
+      el.resultSubtitle.textContent = precheckAllNoop() ? "预检通过：已是最新补丁集，无需推送" : "预检通过，可以推送";
+    }
+    // Keep the command/output blocks honest about the current verdict: a stale
+    // gate reason must not linger after a re-precheck cleared the change.
+    if (closed.length) {
+      setText(el.resultCmdLabel, "推送命令（未执行）");
+      setText(el.resultOutputLabel, "原因（未执行 git push）");
+      el.resultOutput.textContent = closedChangeText(closed[0]) + "\n\n本次在执行 git push 之前被拦截，因此没有 Git 输出。";
+    } else {
+      setText(el.resultCmdLabel, precheckAllNoop() ? "推送命令（无需执行）" : "推送命令（待执行）");
+      setText(el.resultOutputLabel, "说明");
+      el.resultOutput.textContent = precheckAllNoop()
+        ? "将推送的提交已是最新补丁集，无需执行推送；有新改动请用「Amend 并更新补丁集」。"
+        : "重新预检通过，点击右下角「推送到 Gerrit」即执行上面的推送命令。";
+    }
+    const firstBlock = el.resultView.querySelector(".result-block");
+    const row = precheckRow();
+    if (firstBlock) el.resultView.insertBefore(row, firstBlock); else el.resultView.appendChild(row);
+    el.resultView.classList.toggle("fail", closed.length > 0);
+    el.resultIcon.textContent = closed.length ? "✕" : "✓";
+    el.resultTitle.textContent = closed.length ? "推送已拦截" : "预检通过";
+    show(el.btnPush, true);
+    el.btnPush.disabled = false;
+    updatePushEnabled();
+  }
 
   function doPush() {
     if (s.pushing || !s.sel || el.btnPush.disabled) return;
+    const closed = closedIncluded();
+    if (closed.length && s.mode !== "commit") {
+      enterIntercept(closed[0]);
+      return;
+    }
     s.pushing = true;
     s.pushId += 1;
+    s.lastPushOp = s.mode === "commit" ? "commit-push" : "push";
+    s.closedChange = null;
     updatePushEnabled();
     send({ op: s.mode === "commit" ? "commit-push" : "push", id: s.pushId, form: collectForm() });
   }
@@ -1062,6 +1464,12 @@
   function showResult(msg) {
     s.result = msg;
     s.lastResultCommitted = !!msg.committed;
+    const oldRecover = el.resultView.querySelector(".recover-panel");
+    if (oldRecover) oldRecover.remove();
+    for (const sel of [".precheck-row", ".intercept-note"]) {
+      const old = el.resultView.querySelector(sel);
+      if (old) old.remove();
+    }
     document.body.classList.add("result-mode");
     show(el.formView, false);
     show(el.resultView, true);
@@ -1080,8 +1488,24 @@
     el.resultSubtitle.textContent = msg.ok
       ? (msg.summary || "推送完成") + (duration ? " · 用时 " + duration : "")
       : (msg.error || "推送失败");
-    setText(el.resultCommand, msg.command || "—");
-    el.resultOutput.textContent = msg.output || (msg.ok ? "（git 没有输出）" : "（没有更多输出）");
+    // No exit code => git push never ran (a gate or validation intercepted):
+    // label the planned command as not executed and explain why there is no
+    // Git output, instead of leaving two empty shells.
+    const executed = msg.exitCode != null;
+    setText(el.resultCmdLabel, executed ? "推送命令" : "推送命令（未执行）");
+    setText(el.resultCommand, msg.command || (executed ? "—" : "（未生成推送命令）"));
+    if (msg.output) {
+      setText(el.resultOutputLabel, "Git 输出");
+      el.resultOutput.textContent = msg.output;
+    } else if (executed) {
+      setText(el.resultOutputLabel, "Git 输出");
+      el.resultOutput.textContent = msg.ok ? "（git 没有输出）" : "（没有更多输出）";
+    } else {
+      setText(el.resultOutputLabel, "原因（未执行 git push）");
+      el.resultOutput.textContent =
+        (msg.error || msg.summary || "推送未执行") +
+        "\n\n本次在执行 git push 之前被拦截，因此没有 Git 输出。";
+    }
     el.resultLinks.innerHTML = "";
     const links = msg.links || [];
     show(el.resultLinksBlock, links.length > 0);
@@ -1108,12 +1532,32 @@
 
   function onPushResult(msg) {
     if (msg.id !== s.pushId) return;
+    s.intercept = false;
     s.pushing = false;
     s.amendPushing = false;
     showResult(msg);
+    if (!msg.ok && s.closedChange && s.closedChange.id === msg.id) {
+      // Amend already exists (committed) -> recovery only pushes; otherwise
+      // repeat the original op so the amend flow keeps its checked paths.
+      const op = msg.committed ? "push" : s.lastPushOp === "amend-push" ? "amend-push" : "push";
+      const paths = op === "amend-push" ? s.lastAmendPaths : null;
+      const head = el.resultView.querySelector(".result-head");
+      const headIsTip = !s.sel || !(s.sel.commits || []).length || !s.tip || s.tip === s.sel.commits[0].hash;
+      const panel = recoverPanel(s.closedChange.change, op, paths, headIsTip);
+      if (head && head.nextSibling) el.resultView.insertBefore(panel, head.nextSibling);
+      else el.resultView.appendChild(panel);
+    }
   }
 
   function backToForm() {
+    s.closedChange = null;
+    s.intercept = false;
+    const oldRecover = el.resultView.querySelector(".recover-panel");
+    if (oldRecover) oldRecover.remove();
+    for (const sel of [".precheck-row", ".intercept-note"]) {
+      const old = el.resultView.querySelector(sel);
+      if (old) old.remove();
+    }
     if (s.lastResultCommitted) {
       s.lastResultCommitted = false;
       reload();
@@ -1234,6 +1678,15 @@
         break;
       case "amend-result":
         onAmendResult(msg);
+        break;
+      case "precheck-result":
+        onPrecheck(msg);
+        break;
+      case "closed-change":
+        onClosedChange(msg);
+        break;
+      case "settings-changed":
+        onSettingsChanged(msg);
         break;
       case "reload":
         reload();

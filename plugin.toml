@@ -41,11 +41,14 @@ engines.openidea = "^1.25"
 wasm = "dist/plugin.wasm"
 # 启动完成即激活（状态栏常驻入口不需要先点命令）；VCS 变化时唤醒刷新计数；
 # 焦点/打开文件事件也唤醒：装好插件或新开窗口后，编辑器恢复/聚焦即激活并刷新本窗口计数
-activation = ["on-startup-finished", "on-event:vcs-changed", "on-event:editor-focused", "on-event:file-opened"]
+activation = ["on-startup-finished", "on-event:vcs-changed", "on-event:editor-focused", "on-event:file-opened", "on-event:settings-changed"]
+
+[contributes.settings]
+schema = "settings.schema.json"
 
 [capabilities]
 required = ["project.read", "vcs.read", "process:git", "storage", "events"]
-optional = ["clipboard"]
+optional = ["clipboard", "process:ssh"]
 
 [capabilities.reasons]
 "project.read" = "读取当前项目的根目录，用于定位仓库并展示路径。"
@@ -54,6 +57,7 @@ optional = ["clipboard"]
 "storage" = "在本机记住上次填写的审核人、抄送人、Topic、Hashtags 与仓库/远端，卸载即清除。"
 "events" = "订阅 vcs-changed 事件：提交、切换分支、fetch 后自动刷新状态栏的未推送提交计数；拒绝后状态栏仍可用，但只在打开推送窗口或推送后刷新。"
 "clipboard" = "允许页面上的「复制」按钮把 ref、命令与 Change 链接写入系统剪贴板。"
+"process:ssh" = "Dry-run 预检与一键恢复：通过本机 ssh 调用 Gerrit 命令行查询 Change 状态、恢复已废弃的 Change；拒绝后预检降级为仅本地检查，推送功能不受影响。"
 
 [[contributes.commands]]
 id = "open-push"

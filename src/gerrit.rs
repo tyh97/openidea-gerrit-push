@@ -19,6 +19,10 @@ pub struct PushForm {
     /// Checked tracked paths the amend-push flow folds into HEAD; `None`
     /// means every tracked change (a caller that sends no checklist).
     pub amend_paths: Option<Vec<String>>,
+    /// Closed-change recovery chosen in the dialog: `restore` (restore the
+    /// abandoned change, then push) or `new-id` (rewrite HEAD's Change-Id
+    /// via the hook and push as a brand-new change). `None`: normal flow.
+    pub recover: Option<String>,
 }
 
 /// A validated Gerrit destination: `refs/for/<branch>%<options>`.

@@ -40,7 +40,7 @@ if (Test-Path -LiteralPath $pkg) { [System.IO.File]::Delete($pkg) }
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $entries = [System.Collections.Generic.List[object]]::new()
-foreach ($name in @('plugin.toml', 'icon.svg', 'README.md', 'LICENSE')) {
+foreach ($name in @('plugin.toml', 'icon.svg', 'README.md', 'LICENSE', 'settings.schema.json')) {
     $entries.Add([pscustomobject]@{ Source = (Join-Path $root $name); Name = $name })
 }
 $entries.Add([pscustomobject]@{ Source = (Join-Path $root 'dist/plugin.wasm'); Name = 'dist/plugin.wasm' })

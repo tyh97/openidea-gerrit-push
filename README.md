@@ -12,13 +12,15 @@
 
 - **一步提交并推送（0.2.0+）**：在提交工具窗口 / 提交对话框的消息上方工具栏点「提交并推送 Gerrit…」，确认弹窗里的待提交改动与提交信息后，先执行 `git commit`（运行 Git 钩子，Gerrit 的 `commit-msg` 钩子会生成 Change-Id），再连同当前分支已有但未推送的提交一起推送到 `refs/for/<当前分支>`。支持只勾选部分文件 / 部分代码块与 Amend（含仅改提交信息）。
 - **Amend 并更新补丁集**：评审打回后，在推送窗口点「Amend 并更新补丁集…」，确认面板列出工作区已跟踪文件的改动（含已暂存），默认全选、可只勾选部分文件并入 HEAD，保留提交信息与 Change-Id，随后推送新补丁集更新原 Change；未勾选的改动保留在工作区，未跟踪的新文件不会并入。
+- **Dry-run 预检**：推送窗口打开后自动通过 SSH 查询每个待推送 Change-Id 在 Gerrit 上的状态，逐条标注「新建 Change / 更新补丁集 / 已是最新补丁集 / 已合并 / 已废弃 / 分支不符」；发现已废弃 Change 时不再在表单内弹面板：点击「推送到 Gerrit」进入二级处理页，提供「恢复 Change 并继续推送」「换新 Change-Id，提交为新 Change」「重新预检」与再次推送；重新预检通过后处理页直接放行推送，避免服务端状态变化后数据不同步。恢复后若本地提交已是该 Change 的当前补丁集，直接提示「已恢复、无需推送」，不执行必然被 no new changes 拒收的重复推送；预检范围内全部为「已是最新补丁集」时推送按钮禁用并说明原因。已合并进目标分支的提交标绿「已合并」，推送时由 Gerrit 自动跳过；在它分支合并或已废弃的按「分支不符」提示。同一 Change-Id 因 cherry-pick 可能在多个分支各有一个 Change：预检优先取目标分支上的那个判定（更新补丁集 / 已废弃等）；仅当目标分支上还没有、而其它分支有时才标「分支不符」（推送会在目标分支新建 Change，不影响其它分支上的 Change）；悬停预检行或对应徽标可查看解释。设置 › 插件 › Gerrit Push 提供「推送前预检」开关（默认开启）：关闭后跳过服务端预检查询与 Amend 前的 closed 拦截，直接推送以加快速度；已废弃 Change 仍会在推送失败后给出恢复 / 换新入口，显式点「恢复 Change 并…」仍会执行恢复；开关变化经 settings-changed 立即同步到已打开的推送窗口，无需重开。需要可选的 `process:ssh` 权限；拒绝或 SSH 不可用时降级为仅本地检查，推送流程不受影响。设置变更后 45 秒内为宿主 git 子进程冷启动惩罚窗口（实测首个子进程 20-40s）：开窗复用上次状态缓存即时响应、状态栏暂停自动刷新并在窗口结束后补一次真实刷新，避免阻塞单线程实例导致状态栏点击排队；显式刷新/推送不受限制；预检的服务端查询同样暂停，窗口结束后自动重跑。
+- **已关闭 Change 一键处理**：原 Change 被废弃（Abandoned）时，可选「恢复 Change 并继续推送」（`gerrit review --restore` 恢复并确认重新打开后继续原流程）或「换新 Change-Id，提交为新 Change」（amend 去掉旧 Change-Id，由 commit-msg 钩子生成新值后推送，创建全新 Change）；已合并（Merged）的 Change 只提供换新 Change-Id。Amend 并更新补丁集在 amend 前先做该检查，推送失败提示 Change 已关闭时结果页同样给出这两个入口。
 - **自动组装 `refs/for/…`**：默认目标分支**跟随当前分支**（当前在 `feature-6.7` 时生成 `refs/for/feature-6.7`，在 `master` 时生成 `refs/for/master`），可手动修改；detached HEAD 时回退到 `master`。自动附带 `%r=…,cc=…,topic=…,hashtag=…,wip|ready` 等 Gerrit push options。
-- **提交列表**：按 `<remote>/<目标分支>..HEAD` 列出待推送提交（最多 100 个）；可按“推送到哪个提交”只推前面一部分（所选提交及其更早提交）。
+- **提交列表**：按 `<remote>/<目标分支>..HEAD` 列出待推送提交（最多 100 个）；可按“推送到哪个提交”只推前面一部分（所选提交及其更早提交）。预检计数与徽标只跟随实际将推送的范围：把「推送至此」选到更早提交而排除 HEAD 时，HEAD 的已废弃提示与计数随之消失；提交徽标（推送至此 / Change-Id / 预检结论）排在提交第二行横向展示，一行提交只占两行高度；表单不再内嵌恢复面板（移到二级处理页），空间不足时提交卡片整体滚动兜底，弹窗较矮时左列整体滚动而不是把列表压成一条。
 - **Change-Id 检查**：逐条标注是否带 `Change-Id` 页脚；缺少时给出 `commit-msg` 钩子安装命令，并要求勾选确认才允许继续推送。
 - **审核人 / 抄送人**：审核人写入 `r=`，抄送人写入 `cc=`，支持邮箱或 Gerrit 用户名，逗号 / 分号 / 空格分隔，自动去重。
 - **Topic / Hashtags / WIP / Ready**：可选，自动做 ref 安全字符转义。
 - **推送前预览**：实时显示组装后的 ref 与完整 `git push` 命令，可一键复制。
-- **推送反馈**：展示 `git push` 原始输出；提取 Change 链接；对常见失败（缺少 Change-Id、no new changes、认证失败、Change 已关闭、非快进等）给出中文原因提示。
+- **推送反馈**：展示 `git push` 原始输出；提取 Change 链接；对常见失败（缺少 Change-Id、no new changes、认证失败、Change 已关闭、非快进等）给出中文原因提示。被预检 / 守卫拦截而未执行 `git push` 时，结果页显示「推送命令（未执行）」与计划命令、以及「原因（未执行 git push）」拦截说明，不再留下空的命令 / 输出框。
 - **推送完成通知**：推送成功后弹出 IDE 通知，带「打开 Change」「复制链接」按钮，关闭弹窗后也能一键在浏览器打开评审页面；一次推送多个 Change 时可打开全部（最多 10 个，超出部分提示在弹窗内复制）或复制全部链接。失败不弹通知，原因与原始输出仍在弹窗内。
 - **Amend HEAD 补 Change-Id**：将推送的提交缺少 Change-Id 且缺的是最新提交（HEAD）时，警告框内提供「Amend HEAD 补 Change-Id」按钮：一键执行 `git commit --amend --no-edit`，由已安装的 `commit-msg` 钩子生成 Change-Id，随后自动刷新提交列表。暂存区已有改动也不受影响：amend 通过从 HEAD 播种的私有临时索引提交（与一步提交同一机制），只重写 HEAD 的提交信息，真实暂存区与工作区保持原样；要求非 detached HEAD、无进行中的 merge/cherry-pick/rebase（按 `git status` 的真实操作状态判断，历史 rebase 残留的 `REBASE_HEAD` 引用不会误拦）；未装钩子或 HEAD 已带 Change-Id 时拒绝执行并说明原因。只修复 HEAD，更早的提交仍需 `git rebase -i` 配合钩子补齐。
 - **记住偏好**：上次的仓库、远端、审核人、抄送人、Topic、Hashtags、推送状态保存在插件本机存储中（目标分支每次按当前分支带出）。
@@ -80,6 +82,7 @@ Change 已在 Gerrit 上、评审意见要求修改时，不必再走「改代�
 2. 「工作区有 N 项未提交的改动」提示下会出现 **Amend 并更新补丁集…** 按钮（条件：最新提交带 Change-Id、非 detached HEAD、「推送至此」选在最新提交）。点击后展开确认面板，列出已跟踪改动的文件清单与目标 ref；清单默认全选，可取消勾选只并入部分文件（未勾选的改动保留在工作区）。文件多时清单在面板内部滚动，确认/取消按钮始终可见，不会遮住窗口底部。
 3. 点 **确认 Amend 并推送**：插件用 HEAD 播种的临时索引执行 `git commit --amend --no-edit`，只把勾选文件的改动（已暂存 + 未暂存）并入 HEAD，提交信息与 Change-Id 保持不变（Git 钩子照常运行），随后推送到 `refs/for/<目标分支>`——Gerrit 上是原 Change 的新补丁集，不会新建 Change。
 4. 结果页显示「Amend 并推送成功」与 Change 链接； amend 成功但推送失败时显示「已 Amend，推送失败」，可点 **继续推送** 调整后重试，不会重复 amend。
+5. 若 HEAD 的 Change-Id 对应的 Change 已关闭（已废弃 / 已合并），amend 前的预检会直接拦截并给出「恢复 Change 并更新补丁集」「换新 Change-Id，提交为新 Change」两个一键入口，不会先 amend 再被服务端拒绝。
 
 说明与守卫：
 
@@ -88,6 +91,7 @@ Change 已在 Gerrit 上、评审意见要求修改时，不必再走「改代�
 - detached HEAD、merge / cherry-pick / rebase / revert 进行中、HEAD 没有 Change-Id、工作区没有已跟踪改动时拒绝执行并给出原因；HEAD 缺 Change-Id 时先用「Amend HEAD 补 Change-Id」。
 - amend 后若提交信息的 Change-Id 丢失或变化（钩子非官方版本等），不会执行推送并明确报错，避免误建新 Change。
 - 真实索引在 amend 后按并入的路径同步（`git reset -q HEAD -- <paths>`），工作区文件本身不被改动；同步失败会在结果中提示。
+- 换新 Change-Id 同样走 HEAD 播种的临时索引：只去掉提交信息里的 `Change-Id:` 页脚（其余内容原样保留），由钩子生成新值；钩子未生成新值时不推送并明确报错。恢复 Change 走 Gerrit SSH 命令行（`gerrit review --restore`），恢复后会重新查询确认状态已重新打开才继续推送。
 
 ### 把按钮固定到顶部工具栏左侧（可选）
 
@@ -145,8 +149,9 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 | `storage` | 记住表单偏好 |
 | `events` | 订阅 `vcs-changed` 事件：提交、切换分支、fetch 后自动刷新状态栏的未推送提交计数；拒绝后状态栏仍可用，但只在打开推送窗口或推送后刷新 |
 | `clipboard`（可选） | 页面「复制」按钮与推送成功通知的「复制链接」按钮经插件调用宿主剪贴板 API 写入系统剪贴板；未授权或拒绝时提示手动选择文本复制（沙箱页面内不做兜底写入） |
+| `process:ssh`（可选） | Dry-run 预检与一键恢复：调用本机 `ssh` 执行 Gerrit 命令行（`gerrit query` 查询 Change 状态、`gerrit review --restore` 恢复废弃 Change），沿用系统 git 的 SSH 凭据；拒绝后预检降级为仅本地检查，推送不受影响 |
 
-插件不会访问网络、不会读写项目文件；所有 Git 操作都由本机 `git` 完成，凭据沿用系统 git 配置。
+插件不直接访问网络、不会读写项目文件；所有 Git 操作都由本机 `git` 完成，预检 / 恢复由本机 `ssh` 调用 Gerrit 命令行完成（可选权限），凭据沿用系统 git / SSH 配置。
 
 ## 已知限制
 
@@ -173,6 +178,7 @@ openidea-gerrit-push/
 ├─ src/lib.rs                  插件入口、对话框消息协议、状态构建、推送与结果处理
 ├─ src/gerrit.rs               refs/for 组装、参数校验、转义（纯逻辑 + 单测）
 ├─ src/git.rs                  git 调用、临时索引提交、输出解析（纯逻辑 + 单测）
+├─ src/precheck.rs             Gerrit SSH 预检 / 恢复（URL 解析、查询解析、verdict 纯逻辑 + 单测）
 ├─ scripts/release.ps1         构建 wasm → 打包 .oiplugin（不改版本号、不自动提交）
 ├─ web/index.html              推送窗口页面
 ├─ web/app.js                  窗口交互（无构建工具、无外部依赖）
@@ -213,11 +219,15 @@ pwsh scripts/release.ps1
 | 页面 → 插件 | `preview` | 校验表单并返回组装后的 ref 与命令预览 |
 | 插件 → 页面 | `preview` | `destination`、`command` 或 `error` |
 | 页面 → 插件 | `push` | 执行 `git push` |
+| 页面 → 插件 | `precheck` | Dry-run 预检：按表单仓库 / 远端 / 目标分支查询每个待推送 Change-Id 的服务端状态（SSH 不可用时降级） |
+| 插件 → 页面 | `precheck-result` | `ok`、`server.available` / `server.reason`、`target`、`commits[]`（`hash`、`changeId`、`verdict`、`status`、`number`、`url` 等）；verdict：new / update / noop / merged / abandoned / branch-mismatch / no-change-id / unchecked |
+| 插件 → 页面 | `closed-change` | 推送被拒 / amend 前拦截且确认 Change 已关闭时附带 `change`（number、status、url、changeId、branch、patchSet），页面据此给出一键恢复 / 换新 Change-Id 入口 |
 | 插件 → 页面 | `push-result` | `ok`、`summary`、`error`、`output`、`links`、`exitCode`、`durationMs` 等 |
 | 页面 → 插件 | `commit-push` | 一步提交并推送：按提交窗口 draft 执行 `git commit`，再 `git push` 到 Gerrit（`state.pending` 存在时可用） |
 | 页面 → 插件 | `amend-head` | 一键 amend HEAD 补 Change-Id（`repo` 指定仓库；需已装 commit-msg 钩子；暂存区改动不受影响） |
 | 插件 → 页面 | `amend-result` | `ok`、`message`、`output`、`oldHash`、`newHash`；成功后页面刷新提交列表，提交模式下同步更新 HEAD 守卫 |
 | 页面 → 插件 | `amend-push` | Amend 并更新补丁集：把勾选的工作区已跟踪改动并入 HEAD（保留提交信息与 Change-Id），再 `git push` 到 Gerrit；`form.amendPaths` 为勾选路径清单（缺省并入全部已跟踪改动）；结果 `committed: true, amended: true` |
+| 页面 → 插件 | `push` / `amend-push`（恢复模式） | `form.recover = "restore"`：先恢复废弃 Change 并确认重新打开，再走原推送 / amend 流程；`form.recover = "new-id"`：amend 换新 Change-Id 后推送为新 Change（amend-push 时仍并入 `amendPaths` 勾选改动） |
 | 页面 → 插件 | `copy` | 把文本写入系统剪贴板（由插件调用宿主 `clipboard` 能力） |
 | 插件 → 页面 | `copied` | 复制结果（`ok` / `error`），页面据此提示成功或“请允许 clipboard 权限” |
 | 插件 → 页面 | `push-result`（提交模式） | 额外包含 `committed`、`commitHash`；提交成功但推送失败时 `committed: true, ok: false` |
@@ -232,6 +242,8 @@ pwsh scripts/release.ps1
 | 提示权限被拒绝 / 认证失败 | 在终端里执行同样的 `git push` 确认凭据（SSH Key、HTTPS 密码 / token、credential helper） |
 | Gerrit 拒绝：`missing Change-Id` | 在仓库根目录执行提示中的 `commit-msg` 钩子安装命令，再 `git commit --amend --no-edit` 为已有提交补齐 Change-Id（多提交可用 `git rebase -i` 或重新生成） |
 | `no new changes` | 提交内容与已有 Change 相同，未产生更新；修改提交后重试 |
+| Gerrit 拒绝：`change … closed` | 原 Change 已废弃（或 amend 目标已合并）。预检开启时点击推送会进入二级处理页，给出「恢复 Change 并继续推送」「换新 Change-Id，提交为新 Change」「重新预检」入口；也可在 Gerrit 网页 Restore 后在处理页重新预检再推送 |
+| 预检显示「服务端预检不可用」 | 在 Settings › Plugins 允许 `process:ssh`，并确认本机 `ssh` 可用、远端是 SSH 地址；不影响推送本身 |
 | 刷新后目标分支列表为空 / 缺少分支 | 在终端 `git fetch <remote>` 后重试，或直接在目标分支输入框手填分支名 |
 
 ## License
