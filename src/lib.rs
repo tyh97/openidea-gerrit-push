@@ -26,7 +26,7 @@ const STATUS_DEBOUNCE_MS: u32 = 600;
 /// One-shot retry when activation happened before any project was open.
 /// Per-window safety net: keeps the count fresh even if no event arrives.
 const STATUS_POLL_TIMER: &str = "gerrit-status-poll";
-const STATUS_POLL_MS: u32 = 60_000;
+const STATUS_POLL_MS: u32 = 120_000;
 /// Notification buttons open at most this many Change tabs at once.
 const OPEN_LINKS_LIMIT: usize = 10;
 
@@ -2931,7 +2931,7 @@ mod tests {
         plugin.handle_events(&[fired], &host.invocation());
         assert_eq!(host.status_items()["gerrit-push"].text, "Gerrit ⇡ 1");
         // The window-context refresh arms the per-window safety-net poll.
-        assert_eq!(host.timers().get("gerrit-status-poll"), Some(&60_000));
+        assert_eq!(host.timers().get("gerrit-status-poll"), Some(&120_000));
         // A status refresh borrows the 60 s budget via a task (dropped at once:
         // ended, no progress reported), so a busy machine cannot kill it at 5 s.
         let tasks = host.tasks();
