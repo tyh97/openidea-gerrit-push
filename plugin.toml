@@ -1,6 +1,6 @@
 id = "tyh97.gerrit-push"
 name = "Gerrit Push"
-version = "0.3.0"
+version = "0.3.1"
 description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支提交组装成 refs/for/<目标分支>，可填写审核人（r=）、抄送人（cc=）、Topic、Hashtags 与 WIP/Ready 状态，一键推送并查看结果。
 
 【主要功能】
@@ -23,7 +23,8 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 """
 authors = ["tyh97"]
 license = "MIT"
-change-notes = """0.3.0 — 功能升级：① 状态栏常驻入口：按窗口显示当前分支领先远端的提交数（Gerrit ⇡ N），点击打开推送窗口，提交 / 切分支 / fetch 后自动刷新、120 秒静默兜底；GitHub / GitLab 等已知非 Gerrit 远端显示 Gerrit ⚠ 并禁止推送。② 推送完成通知：成功后 IDE 通知一键打开 / 复制 Change 链接，多个 Change 可全部打开 / 复制。③ 一键 Amend HEAD 补 Change-Id：HEAD 缺 Change-Id 且装有 commit-msg 钩子时一键 amend --no-edit 由钩子生成；HEAD 播种临时索引提交，暂存区改动不受影响。④ Amend 并更新补丁集：评审打回后把工作区已跟踪改动（含已暂存、逐文件勾选）并入 HEAD，保留提交信息与 Change-Id 推送新补丁集更新原 Change；未跟踪新文件不并入。⑤ Dry-run 推送前预检：经 SSH 逐条查询待推送 Change-Id 的服务端状态并标注，已关闭 Change 推送前拦截，一键恢复废弃 Change 或换新 Change-Id 提交为新 Change；设置页可关闭，推送成功后返回修改自动重新预检。⑥ 评审必填项：设置页勾选审核人 / 抄送人 / Topic / Hashtags 为必填，推送 / 提交并推送 / Amend 并更新补丁集执行 git 前校验缺项并拦截。⑦ 稳定性：修复 LSP 抢占 CPU 时状态栏刷新超时崩溃；移除设置变更后的子进程隔离窗，改为轻量慢调用与关键路径日志。新增必需权限 events、可选权限 process:ssh（预检 / 恢复，拒绝后降级为仅本地检查，推送不受影响）。
+change-notes = """0.3.1 — 安全修复：预检 / 恢复的 SSH 目标解析拒绝以 - 开头的主机名与用户名，ssh 参数在目的地前加 -- 终止符，防止恶意远端 URL（如 ssh://-oProxyCommand=…）把自身注入成 ssh 选项造成本地命令执行；正常 SSH 远端不受影响。仅 0.3.0 受影响（预检自 0.3.0 引入）。
+0.3.0 — 功能升级：① 状态栏常驻入口：按窗口显示当前分支领先远端的提交数（Gerrit ⇡ N），点击打开推送窗口，提交 / 切分支 / fetch 后自动刷新、120 秒静默兜底；GitHub / GitLab 等已知非 Gerrit 远端显示 Gerrit ⚠ 并禁止推送。② 推送完成通知：成功后 IDE 通知一键打开 / 复制 Change 链接，多个 Change 可全部打开 / 复制。③ 一键 Amend HEAD 补 Change-Id：HEAD 缺 Change-Id 且装有 commit-msg 钩子时一键 amend --no-edit 由钩子生成；HEAD 播种临时索引提交，暂存区改动不受影响。④ Amend 并更新补丁集：评审打回后把工作区已跟踪改动（含已暂存、逐文件勾选）并入 HEAD，保留提交信息与 Change-Id 推送新补丁集更新原 Change；未跟踪新文件不并入。⑤ Dry-run 推送前预检：经 SSH 逐条查询待推送 Change-Id 的服务端状态并标注，已关闭 Change 推送前拦截，一键恢复废弃 Change 或换新 Change-Id 提交为新 Change；设置页可关闭，推送成功后返回修改自动重新预检。⑥ 评审必填项：设置页勾选审核人 / 抄送人 / Topic / Hashtags 为必填，推送 / 提交并推送 / Amend 并更新补丁集执行 git 前校验缺项并拦截。⑦ 稳定性：修复 LSP 抢占 CPU 时状态栏刷新超时崩溃；移除设置变更后的子进程隔离窗，改为轻量慢调用与关键路径日志。新增必需权限 events、可选权限 process:ssh（预检 / 恢复，拒绝后降级为仅本地检查，推送不受影响）。
 0.2.9 — 内置 Rust SDK 升级到 OpenIDEA v0.1.62（插件 API 1.25）；功能不变。
 0.2.8 — 提交并推送可靠性修复：① 部分勾选提交不再把 SQL 注释等以 -- 开头的删除行误判成文件头（此前会构造提交失败）；② 重命名 / 复制 / 类型变更也按勾选的改动块提交，不再整文件超范围提交；③ 提交过程按文件续期进度，避免多文件 / 慢钩子被 60 秒预算掐断，任务可取消（在 git commit 前停止）；④ 临时索引改放插件私有目录、按仓库固定名并每次从 HEAD 重播种，不再往用户 .git 逐次堆积（卸载即清）；⑤ 路径大小写按路径形态判断，修复 WASM 产物在 Windows 宿主上仓库 / 路径大小写不一致的误判；⑥ 真实索引同步失败时在结果里给出提示；⑦ 截断的提交列表按真实领先数显示推送计数；⑧ 复制按钮改由宿主剪贴板执行，未授权时提示手动复制；⑨ Change-Id 校验严格为 I+40 位十六进制；⑩ 截图随包发布、README 更新、忽略 .openidea/。
 0.2.7 — 内置 Rust SDK 升级到 OpenIDEA v0.1.61（插件 API 1.24）；功能不变。
