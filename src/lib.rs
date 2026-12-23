@@ -234,20 +234,7 @@ struct GerritPush {
     /// project root because the invocation carries no window id; two windows
     /// of one project share the same count anyway.
     initialized_roots: HashSet<String>,
-    /// Last successfully built dialog state (ms, project root, JSON), served
-    /// from cache while the post-settings-change spawn penalty window is open.
-    last_state: Option<(u64, String, String)>,
-    /// When settings-changed last arrived; 0 = never.
-    settings_changed_at: u64,
 }
-
-/// The host's first git subprocess spawn after a settings change measured
-/// 20-40 s (cold penalty); later spawns are ~0.1 s again. While that window
-/// is open, serve the dialog from the last state cache and pause status
-/// refreshes so neither blocks the single-threaded instance (queued
-/// status-bar clicks otherwise read as "the dialog never opens").
-const SPAWN_QUARANTINE_MS: u32 = 45_000;
-const QUARANTINE_TIMER: &str = "gerrit-quarantine-end";
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -358,10 +345,6 @@ impl GerritPush {
     /// Compute one project's status bar item: how many commits the current
     /// branch is ahead of `<remote>/<branch>` — what a push would send to
     /// review. Best-effort: any git failure degrades to a plain "Gerrit" item.
-    fn in_spawn_quarantine(&self) -> bool {
-        self.settings_changed_at > 0 && now_ms().saturating_sub(self.settings_changed_at) < SPAWN_QUARANTINE_MS as u64
-    }
-
     fn compute_status(&mut self, project: Option<openidea_plugin::Project>) -> ComputedStatus {
         host::log(
             LogLevel::Info,
@@ -478,10 +461,12 @@ impl GerritPush {
         // stays in the status bar.
         let task = host::begin_task("Gerrit 状态刷新", false);
         drop(task);
-        if self.in_spawn_quarantine() {
-            return;
-        }
+        let started = now_ms();
         self.refresh_status(ctx.project(), true);
+        let ms = now_ms().saturating_sub(started);
+        if ms >= 1_000 {
+            host::log(LogLevel::Warn, &format!("slow status refresh ms={ms}"));
+        }
     }
 
     fn apply_status_from_state(&mut self, state: &State, ctx: &Invocation) {
@@ -670,22 +655,12 @@ impl GerritPush {
         let op = value.get("op").and_then(|v| v.as_str()).unwrap_or("");
         match op {
             "ready" => {
-                if self.in_spawn_quarantine() {
-                    let root_now = ctx.project().and_then(|p| p.root().ok()).unwrap_or_default();
-                    if let Some((_, root, json)) = &self.last_state {
-                        if *root == root_now {
-                            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(json) {
-                                val["precheckEnabled"] = serde_json::json!(self.precheck_enabled());
-                                post(serde_json::json!({ "op": "state", "reason": "init", "state": val }));
-                                return;
-                            }
-                        }
-                    }
-                }
+                host::log(LogLevel::Info, "dialog ready: loading state");
                 let prefs = self.prefs();
                 let _task = host::begin_task("Gerrit Push", false);
+                let started = now_ms();
                 let state = self.build_state(ctx, &prefs, "", "", "");
-                self.last_state = Some((now_ms(), state.project_root.clone(), serde_json::to_string(&state).unwrap_or_default()));
+                host::log(LogLevel::Info, &format!("dialog ready: state built ms={}", now_ms().saturating_sub(started)));
                 if state.fatal.is_none() {
                     self.apply_status_from_state(&state, ctx);
                 }
@@ -695,8 +670,9 @@ impl GerritPush {
                 let req: RefreshReq = serde_json::from_value(value).unwrap_or_default();
                 let prefs = self.prefs();
                 let _task = host::begin_task("Gerrit Push", false);
+                let started = now_ms();
                 let state = self.build_state(ctx, &prefs, &req.repo, &req.remote, &req.target);
-                self.last_state = Some((now_ms(), state.project_root.clone(), serde_json::to_string(&state).unwrap_or_default()));
+                host::log(LogLevel::Info, &format!("dialog refresh: state built ms={}", now_ms().saturating_sub(started)));
                 if state.fatal.is_none() {
                     let mut prefs = self.prefs();
                     prefs.last_repo = normalize_root(&state.repo);
@@ -719,7 +695,10 @@ impl GerritPush {
             }
             "precheck" => {
                 let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                host::log(LogLevel::Info, &format!("precheck: start id={}", req.id));
+                let started = now_ms();
                 let resp = self.precheck_response(&req, ctx);
+                host::log(LogLevel::Info, &format!("precheck: done id={} ms={}", req.id, now_ms().saturating_sub(started)));
                 post(resp);
             }
             "push" => {
@@ -1606,13 +1585,6 @@ impl GerritPush {
                 "commits": [],
             });
         }
-        if self.in_spawn_quarantine() {
-            return serde_json::json!({
-                "op": "precheck-result", "id": req.id, "ok": true,
-                "server": { "available": false, "reason": "设置变更后宿主子进程冷启动窗口内暂不查询，窗口结束后自动预检" },
-                "commits": [],
-            });
-        }
         // The git reads below spawn children before the SSH query; give the whole
         // call the background budget so a slow host spawn cannot trap at 5 s.
         let task = host::begin_task("Gerrit 预检", true);
@@ -2132,20 +2104,13 @@ impl Plugin for GerritPush {
                 // The precheck switch lives in Settings › Plugins: tell an open
                 // dialog right away so its row and panels follow without reopen.
                 Event::Other { kind, .. } if kind.as_str() == "settings-changed" => {
+                    host::log(LogLevel::Info, &format!("settings-changed: precheck={}", self.precheck_enabled()));
                     post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled() }));
-                    self.settings_changed_at = now_ms();
-                    let _ = host::schedule(QUARANTINE_TIMER, SPAWN_QUARANTINE_MS);
                 }
                 // A closed window forgets its initialization: the next open
                 // initializes it again on the first focus/caret signal.
                 Event::ProjectClosed(root) => {
                     self.initialized_roots.remove(&root_key(root));
-                }
-                Event::Timer(id) if id == QUARANTINE_TIMER => {
-                    self.update_status_item(ctx);
-                    // An open dialog re-runs its precheck on settings-changed; the window
-                    // just ended, so the deferred server query can run warm now.
-                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled() }));
                 }
                 Event::Timer(id) if id == STATUS_TIMER => self.update_status_item(ctx),
                 Event::Timer(id) if id == STATUS_POLL_TIMER => self.update_status_item(ctx),
@@ -2166,10 +2131,12 @@ impl Plugin for GerritPush {
                 }
                 self.pending = None;
                 self.pending_head = None;
+                host::log(LogLevel::Info, "open-push: revealing dialog");
                 host::reveal_view(VIEW)?;
                 // When the dialog was already open, reveal does nothing; ask it to
                 // reload the repository state so the window reflects the current branch.
                 let _ = host::post_view_message(VIEW, "{\"op\":\"reload\"}");
+                host::log(LogLevel::Info, "open-push: dialog revealed");
                 Ok(None)
             }
             "commit-and-push" => {
@@ -3676,53 +3643,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_change_quarantine_serves_cached_state_without_spawns() {
-        let host = install_amend_push_ssh_mock(0, "", SSH_ABANDONED, None, None);
+    fn settings_change_keeps_status_refresh_and_precheck_running() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
         let mut plugin = GerritPush::default();
-        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
-        let runs_before = host.process_runs().len();
-        host.set_setting("precheck", "false");
-        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
-        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
-        let messages = view_texts(&host);
-        let states: Vec<&String> = messages.iter().filter(|m| m.contains("\"op\":\"state\"")).collect();
-        assert_eq!(states.len(), 2, "{messages:?}");
-        assert!(states[1].contains("\"precheckEnabled\":false"), "{}", states[1]);
-        assert_eq!(host.process_runs().len(), runs_before, "cached ready must not spawn");
-    }
-
-    #[test]
-    fn settings_change_quarantine_pauses_status_refresh() {
-        let host = install_amend_push_ssh_mock(0, "", SSH_ABANDONED, None, None);
-        let mut plugin = GerritPush::default();
-        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
+        let changed = Event::Other { kind: "settings-changed".into(), data: "{}".into() };
+        plugin.handle_events(&[changed], &host.invocation());
         let runs_before = host.process_runs().len();
         plugin.handle_events(&[Event::Timer("gerrit-status".into())], &host.invocation());
-        assert_eq!(host.process_runs().len(), runs_before, "quarantined refresh must not spawn");
-    }
-
-    #[test]
-    fn precheck_defers_server_query_inside_quarantine() {
-        let host = install_precheck_mock(true, SSH_ABANDONED);
-        let mut plugin = GerritPush::default();
-        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
+        assert!(host.process_runs().len() > runs_before, "status refresh must still spawn after settings change");
         plugin.handle_message(PRECHECK_MSG, &host.invocation());
-        let messages = view_texts(&host);
-        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
-        assert!(result.contains("\"available\":false"), "{result}");
-        assert!(!host.process_runs().iter().any(|r| r.program == "ssh"), "{:?}", host.process_runs());
+        assert!(host.process_runs().iter().any(|r| r.program == "ssh"), "precheck must still query after settings change");
     }
 
-    #[test]
-    fn quarantine_end_timer_renotifies_open_dialog() {
-        let host = install_precheck_mock(true, SSH_ABANDONED);
-        let mut plugin = GerritPush::default();
-        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
-        plugin.handle_events(&[Event::Timer("gerrit-quarantine-end".into())], &host.invocation());
-        let messages = view_texts(&host);
-        let notified = messages.iter().filter(|m| m.contains("\"op\":\"settings-changed\"")).count();
-        assert_eq!(notified, 2, "{messages:?}");
-    }
 
     #[test]
     fn settings_changed_notifies_open_dialog() {

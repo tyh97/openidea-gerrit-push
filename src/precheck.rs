@@ -4,7 +4,7 @@
 //! call degrades to a readable "unavailable" reason when the grant, the ssh
 //! binary or the network is missing, so the push flow keeps working as before.
 
-use openidea_plugin::host;
+use openidea_plugin::{host, LogLevel};
 use serde::Serialize;
 
 /// SSH coordinates of a Gerrit remote: `ssh://[user@]host[:port]/path` or the
@@ -196,7 +196,15 @@ pub fn query_string(project: Option<&str>, ids: &[String]) -> String {
 
 fn ssh_run(target: &SshTarget, gerrit_args: &[String]) -> Result<String, String> {
     let argv = ssh_args(target, gerrit_args);
-    match host::run_process("ssh", &argv, None) {
+    let started = crate::git::process_now_ms();
+    let result = host::run_process("ssh", &argv, None);
+    let ms = crate::git::process_now_ms().saturating_sub(started);
+    match &result {
+        Ok(_) if ms >= 1_000 => host::log(LogLevel::Warn, &format!("slow host process: ssh {} ms={ms}", gerrit_args.join(" "))),
+        Err(e) => host::log(LogLevel::Warn, &format!("host process error: ssh {} ms={ms} err={e}", gerrit_args.join(" "))),
+        _ => {}
+    }
+    match result {
         Ok(out) if out.status == Some(0) => Ok(out.stdout),
         Ok(out) => {
             let detail = crate::git::first_line(&out.stderr)

@@ -2,7 +2,7 @@
 //! plus pure parsers that are unit-tested against the SDK mock host.
 
 use openidea_plugin::host::{self, Command};
-use openidea_plugin::{CommitDraft, Error, ProcessOutput};
+use openidea_plugin::{CommitDraft, Error, LogLevel, ProcessOutput};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -27,13 +27,29 @@ pub struct CommitInfo {
     pub change_id: Option<String>,
 }
 
+/// Wall-clock milliseconds for lightweight slow-call logging (no extra host calls).
+pub(crate) fn process_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Runs `git -C <repo> <args>` in the invoking project.
 pub fn git(repo: &str, args: &[&str]) -> Result<ProcessOutput, Error> {
     let mut argv: Vec<String> = Vec::with_capacity(args.len() + 2);
     argv.push("-C".into());
     argv.push(repo.to_string());
     argv.extend(args.iter().map(|a| a.to_string()));
-    openidea_plugin::host::run_process("git", &argv, None)
+    let started = process_now_ms();
+    let result = openidea_plugin::host::run_process("git", &argv, None);
+    let ms = process_now_ms().saturating_sub(started);
+    match &result {
+        Ok(_) if ms >= 1_000 => host::log(LogLevel::Warn, &format!("slow host process: git {} ms={ms}", args.join(" "))),
+        Err(e) => host::log(LogLevel::Warn, &format!("host process error: git {} ms={ms} err={e}", args.join(" "))),
+        _ => {}
+    }
+    result
 }
 
 fn stdout_trimmed(out: &ProcessOutput) -> String {
