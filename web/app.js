@@ -1627,6 +1627,9 @@
     el.btnClose.textContent = "取消";
     requestPreview();
     updatePushEnabled();
+    // A successful push changed server state: re-run the precheck when back
+    // on the form so verdicts and counts reflect the new patch sets.
+    if (s.result && s.result.ok) schedulePrecheck();
   }
 
   function closeDialog() {
