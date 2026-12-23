@@ -8,6 +8,7 @@ description = """OpenIDEA 的 Gerrit 评审推送窗口：自动把当前分支�
 · 推送目标：选择仓库、远端与目标分支（默认跟随当前分支，如 feature-6.7 → refs/for/feature-6.7），自动附带 %r=…,cc=…,topic=… 等 push options
 · 提交列表：列出相对 <remote>/<目标分支> 领先的提交，可选择推送到哪个提交（包含其之前的提交），并标注是否带 Change-Id
 · 审核与抄送：审核人对应 r=，抄送人对应 cc=，支持逗号/空格分隔多个邮箱或 Gerrit 用户名
+· 评审必填项：设置 › 插件 的「评审必填项」勾选列表可把审核人 / 抄送人 / Topic / Hashtags 设为必填，推送 / 提交并推送 / Amend 并更新补丁集前未填写则拦截并列出缺项
 · 推送前预览：实时显示组装后的 ref 与完整 git push 命令
 · 推送反馈：展示 git push 的完整输出，提取 Change 链接，失败原因给出中文提示（如缺少 Change-Id、权限、no new changes）
 · Amend 并更新补丁集：评审打回后一键把工作区已跟踪文件的改动（含已暂存）并入 HEAD，保留提交信息与 Change-Id，推送新补丁集更新原 Change；确认面板先列出将并入的文件，未跟踪新文件不并入

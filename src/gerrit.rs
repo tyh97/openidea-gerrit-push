@@ -25,6 +25,37 @@ pub struct PushForm {
     pub recover: Option<String>,
 }
 
+/// Review fields marked required in Settings › Plugins › Gerrit Push.
+/// All default off: an empty field only blocks pushes the user opted into.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequiredFields {
+    pub reviewers: bool,
+    pub cc: bool,
+    pub topic: bool,
+    pub hashtags: bool,
+}
+
+/// Labels of the required review fields this form leaves empty. "Filled" uses
+/// the same token semantics as `build_ref`: a people list needs one token,
+/// Topic one non-blank value, Hashtags one tag after stripping leading `#`.
+pub fn missing_required(form: &PushForm, required: &RequiredFields) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if required.reviewers && split_list(&form.reviewers).is_empty() {
+        missing.push("审核人");
+    }
+    if required.cc && split_list(&form.cc).is_empty() {
+        missing.push("抄送人");
+    }
+    if required.topic && form.topic.trim().is_empty() {
+        missing.push("Topic");
+    }
+    if required.hashtags && !split_list(&form.hashtags).iter().any(|h| !h.trim_start_matches('#').is_empty()) {
+        missing.push("Hashtags");
+    }
+    missing
+}
+
 /// A validated Gerrit destination: `refs/for/<branch>%<options>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltRef {
@@ -339,6 +370,36 @@ mod tests {
         assert!(parse_people("a@b@c").is_err());
         assert!(parse_people("a,b@x.com").is_ok());
         assert!(parse_people(".hidden").is_err());
+    }
+
+    #[test]
+    fn required_fields_report_only_empty_opted_in_fields() {
+        let all = RequiredFields { reviewers: true, cc: true, topic: true, hashtags: true };
+        let empty = PushForm { target: "master".into(), ..Default::default() };
+        assert_eq!(missing_required(&empty, &all), vec!["审核人", "抄送人", "Topic", "Hashtags"]);
+        assert!(missing_required(&empty, &RequiredFields::default()).is_empty());
+        let filled = PushForm {
+            target: "master".into(),
+            reviewers: "alice@example.com".into(),
+            cc: "carol@example.com".into(),
+            topic: "driver/i42".into(),
+            hashtags: "#stable-fix".into(),
+            ..Default::default()
+        };
+        assert!(missing_required(&filled, &all).is_empty());
+        // Whitespace and bare '#' do not count as filled.
+        let blanks = PushForm {
+            target: "master".into(),
+            reviewers: " ,; ".into(),
+            cc: "\t".into(),
+            topic: "   ".into(),
+            hashtags: "#, ##".into(),
+            ..Default::default()
+        };
+        assert_eq!(missing_required(&blanks, &all), vec!["审核人", "抄送人", "Topic", "Hashtags"]);
+        let only_reviewers = RequiredFields { reviewers: true, ..Default::default() };
+        assert_eq!(missing_required(&empty, &only_reviewers), vec!["审核人"]);
+        assert!(missing_required(&filled, &only_reviewers).is_empty());
     }
 
     #[test]

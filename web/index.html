@@ -98,22 +98,26 @@
         <section class="card">
           <div class="card-head"><h3>评审设置</h3></div>
           <label class="field">
-            <span class="field-label">审核人 <span class="sub">reviewers · <code>r=</code></span></span>
+            <span class="field-label">审核人 <span class="sub">reviewers · <code>r=</code></span><span class="req-mark hidden" id="reqReviewers" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
             <textarea id="reviewers" rows="2" placeholder="alice@example.com, bob" spellcheck="false"></textarea>
+            <div class="field-error hidden" id="reviewersError">必填项：推送前请填写审核人</div>
             <div class="chips" id="reviewerChips"></div>
           </label>
           <label class="field">
-            <span class="field-label">抄送人 <span class="sub">CC · <code>cc=</code></span></span>
+            <span class="field-label">抄送人 <span class="sub">CC · <code>cc=</code></span><span class="req-mark hidden" id="reqCc" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
             <textarea id="cc" rows="2" placeholder="carol@example.com" spellcheck="false"></textarea>
+            <div class="field-error hidden" id="ccError">必填项：推送前请填写抄送人</div>
             <div class="chips" id="ccChips"></div>
           </label>
           <label class="field">
-            <span class="field-label">Topic <span class="sub">可选</span></span>
+            <span class="field-label">Topic <span class="sub" id="topicSub">可选</span><span class="req-mark hidden" id="reqTopic" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
             <input id="topic" type="text" placeholder="例如 driver/i42" spellcheck="false" autocomplete="off">
+            <div class="field-error hidden" id="topicError">必填项：推送前请填写 Topic</div>
           </label>
           <label class="field">
-            <span class="field-label">Hashtags <span class="sub">可选，逗号分隔</span></span>
+            <span class="field-label">Hashtags <span class="sub" id="hashtagsSub">可选，逗号分隔</span><span class="req-mark hidden" id="reqHashtags" title="必填项：至少一个标签，空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
             <input id="hashtags" type="text" placeholder="例如 stable-fix" spellcheck="false" autocomplete="off">
+            <div class="field-error hidden" id="hashtagsError">必填项：推送前请至少填写一个 Hashtag</div>
           </label>
           <label class="field">
             <span class="field-label">推送状态</span>

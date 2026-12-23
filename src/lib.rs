@@ -124,6 +124,8 @@ struct State {
     push_blocked: Option<String>,
     /// Settings › Plugins › Gerrit Push 「推送前预检」 switch (default on).
     precheck_enabled: bool,
+    /// Settings › Plugins › Gerrit Push required review fields (default off).
+    required: gerrit::RequiredFields,
     form: FormDefaults,
     pending: Option<PendingView>,
 }
@@ -311,6 +313,28 @@ impl GerritPush {
     /// every server-side precheck operation, including the amend-push gate.
     fn precheck_enabled(&self) -> bool {
         host::setting_bool("precheck").unwrap_or(true)
+    }
+
+    /// Required review fields from the Settings › Plugins 「评审必填项」
+    /// checkbox-list (default: nothing required). Falls back to the four
+    /// legacy booleans so an install that already opted in keeps its choice.
+    fn required_fields(&self) -> gerrit::RequiredFields {
+        if let Some(json) = host::setting("requiredReviewFields") {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&json) {
+                return gerrit::RequiredFields {
+                    reviewers: list.iter().any(|k| k == "reviewers"),
+                    cc: list.iter().any(|k| k == "cc"),
+                    topic: list.iter().any(|k| k == "topic"),
+                    hashtags: list.iter().any(|k| k == "hashtags"),
+                };
+            }
+        }
+        gerrit::RequiredFields {
+            reviewers: host::setting_bool("requireReviewers").unwrap_or(false),
+            cc: host::setting_bool("requireCc").unwrap_or(false),
+            topic: host::setting_bool("requireTopic").unwrap_or(false),
+            hashtags: host::setting_bool("requireHashtags").unwrap_or(false),
+        }
     }
 
     fn save_prefs_from_form(&mut self, form: &PushForm) {
@@ -542,6 +566,7 @@ impl GerritPush {
         };
         let mut state = State { form, ..Default::default() };
         state.precheck_enabled = host::setting_bool("precheck").unwrap_or(true);
+        state.required = self.required_fields();
         let Some(project) = ctx.project() else {
             state.fatal = Some("没有打开的项目，无法读取 Git 仓库。".into());
             return state;
@@ -749,6 +774,11 @@ impl GerritPush {
     fn push_response(&mut self, req: &PushReq, ctx: &Invocation) -> PushResult {
         let started = now_ms();
         let form = &req.form;
+        // Required review fields gate every push before any git call.
+        let missing = gerrit::missing_required(form, &self.required_fields());
+        if !missing.is_empty() {
+            return failed_result(req.id, required_gate_message(&missing), String::new(), None, None, started);
+        }
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return failed_result(req.id, e, String::new(), None, None, started),
@@ -990,6 +1020,10 @@ impl GerritPush {
                 amended: false,
             }
         };
+        let missing = gerrit::missing_required(form, &self.required_fields());
+        if !missing.is_empty() {
+            return fail(required_gate_message(&missing));
+        }
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return fail(e),
@@ -1263,6 +1297,10 @@ impl GerritPush {
                 amended: true,
             }
         };
+        let missing = gerrit::missing_required(form, &self.required_fields());
+        if !missing.is_empty() {
+            return fail(required_gate_message(&missing));
+        }
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return fail(e),
@@ -1715,6 +1753,15 @@ fn maybe_post_closed_change(id: u64, repo: &str, remote: &str, source: &str, out
     }
 }
 
+/// Gate message for required review fields left empty: name every missing
+/// field so the user knows exactly what to fill before pushing again.
+fn required_gate_message(missing: &[&str]) -> String {
+    format!(
+        "评审设置必填项未填写：{}。请补齐后再推送；必填项可在 设置 › 插件 › Gerrit Push 中调整。",
+        missing.join("、")
+    )
+}
+
 fn failed_result(
     id: u64,
     message: String,
@@ -2104,8 +2151,9 @@ impl Plugin for GerritPush {
                 // The precheck switch lives in Settings › Plugins: tell an open
                 // dialog right away so its row and panels follow without reopen.
                 Event::Other { kind, .. } if kind.as_str() == "settings-changed" => {
-                    host::log(LogLevel::Info, &format!("settings-changed: precheck={}", self.precheck_enabled()));
-                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled() }));
+                    let required = self.required_fields();
+                    host::log(LogLevel::Info, &format!("settings-changed: precheck={} required={:?}", self.precheck_enabled(), required));
+                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled(), "required": required }));
                 }
                 // A closed window forgets its initialization: the next open
                 // initializes it again on the first focus/caret signal.
@@ -3668,6 +3716,99 @@ mod tests {
         plugin.handle_events(&[changed()], &host.invocation());
         let messages = view_texts(&host);
         assert!(messages.iter().any(|m| m.contains("\"op\":\"settings-changed\"") && m.contains("\"precheck\":false")), "{messages:?}");
+    }
+
+    #[test]
+    fn required_reviewers_gate_blocks_push_until_filled() {
+        let host = install_push_mock(0, "remote: SUCCESS\n");
+        host.set_setting("requiredReviewFields", "[\"reviewers\"]");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PUSH_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(result.contains("审核人"), "{result}");
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")), "{:?}", host.process_runs());
+        // Filling the field lifts the gate without touching the setting.
+        plugin.handle_message(
+            r#"{"op":"push","id":32,"form":{"repo":"/work/proj","remote":"origin","target":"master","reviewers":"alice@example.com"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().rev().find(|m| m.contains("\"op\":\"push-result\"")).expect("second push-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")));
+    }
+
+    #[test]
+    fn required_fields_gate_commit_and_amend_push() {
+        let host = install_push_mock(0, "remote: SUCCESS\n");
+        host.set_setting("requiredReviewFields", "[\"reviewers\",\"cc\",\"topic\",\"hashtags\"]");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"commit-push","id":33,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#,
+            &host.invocation(),
+        );
+        plugin.handle_message(
+            r#"{"op":"amend-push","id":34,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let results: Vec<&String> = messages.iter().filter(|m| m.contains("\"op\":\"push-result\"")).collect();
+        assert_eq!(results.len(), 2, "{messages:?}");
+        for result in &results {
+            assert!(result.contains("\"ok\":false"), "{result}");
+            for label in ["审核人", "抄送人", "Topic", "Hashtags"] {
+                assert!(result.contains(label), "{result}");
+            }
+        }
+        assert!(
+            !host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push" || a == "--amend" || a == "commit")),
+            "{:?}",
+            host.process_runs()
+        );
+    }
+
+    #[test]
+    fn required_fields_fall_back_to_legacy_booleans_until_new_key_set() {
+        let host = install_push_mock(0, "remote: SUCCESS\n");
+        let plugin = GerritPush::default();
+        assert_eq!(plugin.required_fields(), gerrit::RequiredFields::default());
+        host.set_setting("requireReviewers", "true");
+        host.set_setting("requireTopic", "true");
+        let legacy = plugin.required_fields();
+        assert!(legacy.reviewers && legacy.topic && !legacy.cc && !legacy.hashtags);
+        // The checkbox-list value wins once present, even when empty.
+        host.set_setting("requiredReviewFields", "[]");
+        assert_eq!(plugin.required_fields(), gerrit::RequiredFields::default());
+        host.set_setting("requiredReviewFields", "[\"cc\"]");
+        let picked = plugin.required_fields();
+        assert!(picked.cc && !picked.reviewers && !picked.topic);
+    }
+
+    #[test]
+    fn required_fields_default_off_and_sync_to_open_dialog() {
+        let host = install_push_mock(0, "remote: SUCCESS\n");
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
+        let messages = view_texts(&host);
+        let state = messages.iter().find(|m| m.contains("\"op\":\"state\"")).expect("state sent");
+        // serde_json sorts object keys, so check the flags individually.
+        assert!(state.contains("\"required\":{"), "{state}");
+        for flag in ["\"reviewers\":false", "\"cc\":false", "\"topic\":false", "\"hashtags\":false"] {
+            assert!(state.contains(flag), "{state}");
+        }
+        host.set_setting("requiredReviewFields", "[\"topic\"]");
+        plugin.handle_events(&[Event::Other { kind: "settings-changed".into(), data: "{}".into() }], &host.invocation());
+        let messages = view_texts(&host);
+        assert!(
+            messages.iter().any(|m| m.contains("\"op\":\"settings-changed\"") && m.contains("\"topic\":true")),
+            "{messages:?}"
+        );
+        plugin.handle_message(r#"{"op":"ready"}"#, &host.invocation());
+        let messages = view_texts(&host);
+        let state = messages.iter().rev().find(|m| m.contains("\"op\":\"state\"")).expect("state sent");
+        assert!(state.contains("\"topic\":true"), "{state}");
     }
 
     #[test]

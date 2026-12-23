@@ -36,6 +36,16 @@
     topic: $("topic"),
     hashtags: $("hashtags"),
     wip: $("wip"),
+    reqReviewers: $("reqReviewers"),
+    reqCc: $("reqCc"),
+    reqTopic: $("reqTopic"),
+    reqHashtags: $("reqHashtags"),
+    topicSub: $("topicSub"),
+    hashtagsSub: $("hashtagsSub"),
+    reviewersError: $("reviewersError"),
+    ccError: $("ccError"),
+    topicError: $("topicError"),
+    hashtagsError: $("hashtagsError"),
     reviewerChips: $("reviewerChips"),
     ccChips: $("ccChips"),
     commandPreview: $("commandPreview"),
@@ -736,8 +746,11 @@
       count.textContent = "已选 " + selected.size + " / " + files.length + " 个文件";
       all.checked = files.length > 0 && selected.size === files.length;
       all.indeterminate = selected.size > 0 && selected.size < files.length;
-      ok.disabled = s.pushing || selected.size === 0;
-      ok.title = selected.size === 0 ? "请至少勾选一个要并入的文件" : "";
+      const missingReq = missingRequiredFields();
+      ok.disabled = s.pushing || selected.size === 0 || missingReq.length > 0;
+      ok.title = selected.size === 0
+        ? "请至少勾选一个要并入的文件"
+        : missingReq.length ? "必填项未填写：" + missingReq.map((f) => f.label).join("、") : "";
     }
     all.addEventListener("change", () => {
       selected.clear();
@@ -758,6 +771,11 @@
     const selected = s.amendSel || new Set(files.map((f) => f.path));
     const paths = files.filter((f) => selected.has(f.path)).map((f) => f.path);
     if (!paths.length) return;
+    const missingReq = missingRequiredFields();
+    if (missingReq.length) {
+      toast("必填项未填写：" + missingReq.map((f) => f.label).join("、"));
+      return;
+    }
     s.pushing = true;
     s.amendPushing = true;
     s.amendConfirm = false;
@@ -805,9 +823,41 @@
     };
   }
 
+  // Required review fields (Settings › Plugins › Gerrit Push). The backend
+  // gates every push on the same rules; the page mirrors them so the button,
+  // field marks and footer explain the block before anything is sent.
+  const REQUIRED_FIELDS = [
+    { key: "reviewers", label: "审核人", filled: (v) => parseTokens(v).length > 0 },
+    { key: "cc", label: "抄送人", filled: (v) => parseTokens(v).length > 0 },
+    { key: "topic", label: "Topic", filled: (v) => !!v.trim() },
+    { key: "hashtags", label: "Hashtags", filled: (v) => parseTokens(v).some((t) => t.replace(/^#+/, "") !== "") },
+  ];
+
+  function missingRequiredFields() {
+    const flags = (s.sel && s.sel.required) || {};
+    return REQUIRED_FIELDS.filter((f) => flags[f.key] && !f.filled(el[f.key].value));
+  }
+
+  function renderRequiredMarks() {
+    const flags = (s.sel && s.sel.required) || {};
+    for (const f of REQUIRED_FIELDS) {
+      const on = !!flags[f.key];
+      const mark = el["req" + f.key.charAt(0).toUpperCase() + f.key.slice(1)];
+      show(mark, on);
+      const empty = on && !f.filled(el[f.key].value);
+      show(el[f.key + "Error"], empty);
+      el[f.key].classList.toggle("invalid", empty);
+    }
+    // 「可选」 would contradict the 必填 badge next to it.
+    show(el.topicSub, !flags.topic);
+    show(el.hashtagsSub, !flags.hashtags);
+  }
+
   function updatePushEnabled() {
+    renderRequiredMarks();
     const commitMode = s.mode === "commit";
     const pending = s.sel && s.sel.pending;
+    const missingReq = missingRequiredFields();
     let disabled = false;
     if (s.pushing || s.amendConfirm) {
       disabled = true;
@@ -835,6 +885,8 @@
       else if (inc.some((c) => !c.hasChangeId) && !s.allowMissing) disabled = true;
       if (precheckAllNoop()) disabled = true;
     }
+    // Required review fields gate every push path, including the handling page.
+    if (missingReq.length) disabled = true;
     // Closed changes no longer disable push: clicking it opens the
     // second-level handling page (recover / re-precheck / push again).
     el.btnPush.disabled = disabled;
@@ -851,6 +903,8 @@
       setStatus("请勾选要并入 HEAD 的文件并核对清单，确认后推送新补丁集", "");
     } else if (s.sel.pushBlocked) {
       setStatus(s.sel.pushBlocked, "error");
+    } else if (missingReq.length) {
+      setStatus("必填项未填写：" + missingReq.map((f) => f.label).join("、") + "（设置 › 插件 › Gerrit Push 可调整必填项）", "error");
     } else if (s.intercept) {
       // On the handling page the footer describes the page state, not the
       // form-level "click push to enter" hint (which would be redundant).
@@ -1349,6 +1403,7 @@
   function onSettingsChanged(msg) {
     if (!s.sel) return;
     s.sel.precheckEnabled = msg.precheck !== false;
+    if (msg.required) s.sel.required = msg.required;
     if (s.sel.precheckEnabled) {
       schedulePrecheck();
     } else {
