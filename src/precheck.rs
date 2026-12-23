@@ -17,7 +17,8 @@ pub struct SshTarget {
 }
 
 /// Parses the SSH destination of a remote URL; anything that is not an SSH
-/// form (or has an empty host) yields `None`.
+/// form (or has an empty host, or a `-`-leading user/host that ssh would
+/// read as an option) yields `None`.
 pub fn parse_ssh_target(url: &str) -> Option<SshTarget> {
     let url = url.trim();
     let (authority, path) = if let Some(rest) = url.strip_prefix("ssh://") {
@@ -41,7 +42,7 @@ pub fn parse_ssh_target(url: &str) -> Option<SshTarget> {
         None => (None, authority),
     };
     if let Some(u) = &user {
-        if u.is_empty() || u.chars().any(|c| c.is_whitespace() || c == '@' || c == '/') {
+        if u.is_empty() || u.starts_with('-') || u.chars().any(|c| c.is_whitespace() || c == '@' || c == '/') {
             return None;
         }
     }
@@ -51,7 +52,7 @@ pub fn parse_ssh_target(url: &str) -> Option<SshTarget> {
         }
         _ => (hostport, None),
     };
-    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c == '/' || c == '@') {
+    if host.is_empty() || host.starts_with('-') || host.chars().any(|c| c.is_whitespace() || c == '/' || c == '@') {
         return None;
     }
     Some(SshTarget { user, host: host.to_string(), port })
@@ -74,7 +75,9 @@ pub fn project_of_remote(url: &str) -> Option<String> {
 }
 
 /// `ssh` arguments for a Gerrit CLI command: batch mode (never prompt), a
-/// connection timeout, the URL's port when present, then `gerrit <args>`.
+/// connection timeout, the URL's port when present, then `--` (so a
+/// `-`-leading destination can never be read as an option), the destination
+/// and `gerrit <args>`.
 pub fn ssh_args(target: &SshTarget, gerrit_args: &[String]) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "-o".into(),
@@ -86,6 +89,7 @@ pub fn ssh_args(target: &SshTarget, gerrit_args: &[String]) -> Vec<String> {
         argv.push("-p".into());
         argv.push(port.to_string());
     }
+    argv.push("--".into());
     argv.push(match &target.user {
         Some(u) => format!("{u}@{}", target.host),
         None => target.host.clone(),
@@ -319,12 +323,36 @@ mod tests {
         let argv = ssh_args(&t, &["query".into(), "change:I1".into()]);
         assert_eq!(
             argv,
-            vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", "29418", "u@h", "gerrit", "query", "change:I1"]
+            vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", "29418", "--", "u@h", "gerrit", "query", "change:I1"]
         );
         let t = parse_ssh_target("h:p").unwrap();
         let argv = ssh_args(&t, &["review".into()]);
         assert!(!argv.iter().any(|a| a == "-p"));
-        assert_eq!(argv[4], "h");
+        assert_eq!(argv[4], "--");
+        assert_eq!(argv[5], "h");
+    }
+
+    #[test]
+    fn rejects_dash_leading_user_and_host() {
+        // A malicious remote URL must not turn into ssh options (-oProxyCommand=…).
+        assert!(parse_ssh_target("ssh://-oProxyCommand=id/team/proj").is_none());
+        assert!(parse_ssh_target("-oProxyCommand=id:team/proj").is_none());
+        assert!(parse_ssh_target("ssh://-oProxyCommand=id@host/team/proj").is_none());
+        assert!(parse_ssh_target("-oProxyCommand=id@host:team/proj").is_none());
+        assert!(parse_ssh_target("ssh://user@-oProxyCommand=id/team/proj").is_none());
+        assert!(parse_ssh_target("ssh://gerrit.example.com/team/proj").is_some());
+    }
+
+    #[test]
+    fn ssh_args_place_double_dash_immediately_before_destination() {
+        // Even if a `-`-leading host slipped past the parser, `--` keeps ssh
+        // from reading the destination as an option.
+        let t = SshTarget { user: Some("u".into()), host: "-oProxyCommand=id".into(), port: Some(29418) };
+        let argv = ssh_args(&t, &["query".into()]);
+        let dash = argv.iter().position(|a| a == "--").expect("-- terminator");
+        assert_eq!(argv[..dash], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", "29418"]);
+        assert_eq!(argv[dash + 1], "u@-oProxyCommand=id");
+        assert_eq!(argv[dash + 2], "gerrit");
     }
 
     fn change_json(id: &str, number: u64, status: &str, branch: &str, revision: &str) -> String {
