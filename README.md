@@ -82,7 +82,7 @@ cargo test
 pwsh scripts/release.ps1         # 构建 wasm + 打包 .oiplugin
 ```
 
-- `scripts/release.ps1` 只构建与打包：**不改版本号、不自动提交**；升版本需同步 `plugin.toml` 与 `Cargo.toml` 后重跑，提交自行掌握。
+- `scripts/release.ps1` 只构建与打包：**不改版本号、不自动提交**；升版本需同步 `plugin.toml`、`Cargo.toml` 与 `Cargo.lock` 后重跑，提交自行掌握。
 - 装有 `openidea-plugin` CLI 时可用 `openidea-plugin build / link / check`（check 按 IDE 安装同款校验清单）。
 - SDK vendored 于 `vendor/openidea-plugin`（`l0ng-ai/openidea` 标签 `v0.1.62`），离线可构建；升级时替换并同步 `engines.openidea`。
 - 页面与插件经 `window.openidea.postMessage` / `host::post_view_message` 以带 `op` 的 JSON 消息通信，协议见 `src/lib.rs` 的 `handle_message`。
