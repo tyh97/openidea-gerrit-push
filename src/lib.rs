@@ -7,9 +7,11 @@ mod i18n;
 mod gerrit;
 mod git;
 mod precheck;
+mod probe;
 
 use gerrit::PushForm;
 use git::{CommitInfo, RemoteInfo};
+use probe::RemoteKind;
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
     CommitDraft, Context, Error, Event, EventKind, Invocation, LogLevel, NotificationAction, NotificationLevel, Plugin,
@@ -21,6 +23,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const VIEW: &str = "push";
 const PREFS_KEY: &str = "prefs";
+/// Cached remote probe results, keyed by remote push URL.
+const REMOTE_KINDS_KEY: &str = "remoteKinds";
+/// How long a decisive probe answer (Gerrit / NotGerrit) is trusted.
+const REMOTE_KIND_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long an inconclusive probe (Unknown) suppresses re-probing.
+const REMOTE_UNKNOWN_TTL_MS: u64 = 5 * 60 * 1000;
+/// Cap on remembered remote probe entries.
+const REMOTE_KINDS_LIMIT: usize = 32;
 const STATUS_ITEM: &str = "gerrit-push";
 const STATUS_TIMER: &str = "gerrit-status";
 /// vcs-changed bursts (rebase, fetch) coalesce into one status refresh.
@@ -34,6 +44,10 @@ const OPEN_LINKS_LIMIT: usize = 10;
 /// Same-target auto-fetch is skipped within this window so the automatic
 /// precheck right after a state load does not fetch the remote twice.
 const FETCH_DEDUPE_MS: u64 = 5_000;
+/// After a failed auto-fetch, the same target is not fetched again for this
+/// long: an unreachable remote must not turn every precheck/refresh into
+/// another full connect timeout.
+const FETCH_FAILURE_COOLDOWN_MS: u64 = 60_000;
 
 /// One project's computed status bar item plus the facts behind it.
 struct ComputedStatus {
@@ -54,6 +68,12 @@ fn blocked_item(reason: &str) -> StatusItem {
         tooltip: Some(t!("click_open_gerrit_push_window_3", reason = reason)),
         command: Some("open-push".into()),
     }
+}
+
+/// The remote kind could not be established (probe failed or timed out):
+/// pushing stays allowed, but the status bar stops claiming a confirmed Gerrit.
+fn unknown_item(tooltip: &str) -> StatusItem {
+    StatusItem { text: "Gerrit ?".into(), tooltip: Some(tooltip.into()), command: Some("open-push".into()) }
 }
 
 /// Item for a known ahead count. `None`: the remote branch is not present
@@ -98,6 +118,15 @@ struct Prefs {
     wip: String,
 }
 
+/// One cached remote probe result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteKindEntry {
+    url: String,
+    kind: RemoteKind,
+    at: u64,
+}
+
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FormDefaults {
@@ -136,6 +165,9 @@ struct State {
     hook_hint: String,
     /// Known non-Gerrit remote (GitHub/GitLab…): push is refused with this reason.
     push_blocked: Option<String>,
+    /// Remote-kind probe failed or timed out: pushing is allowed, but the
+    /// status bar shows an unconfirmed state instead of a Gerrit count.
+    remote_unknown: bool,
     /// Result of the automatic `git fetch <remote>/<target>` before the commit
     /// list was read (None when disabled, skipped, or the branch is new).
     fetch_note: Option<FetchNote>,
@@ -246,6 +278,10 @@ struct PushResult {
 #[derive(Default)]
 struct GerritPush {
     prefs: Option<Prefs>,
+    /// Probe results per remote URL (Gerrit / NotGerrit / Unknown) with the
+    /// time they were learned: probing is a network call, so the status bar and
+    /// dialog read this cache instead of re-probing on every refresh.
+    remote_kinds: Option<Vec<RemoteKindEntry>>,
     /// The Commit window draft captured when `commit-and-push` was invoked.
     pending: Option<CommitDraft>,
     /// HEAD of the draft's repository when that draft was captured: the host only
@@ -262,10 +298,13 @@ struct GerritPush {
     /// project root because the invocation carries no window id; two windows
     /// of one project share the same count anyway.
     initialized_roots: HashSet<String>,
-    /// Target key (`repo|remote|branch`), start time and note of the last
-    /// auto-fetch attempt. An immediate duplicate fetch is skipped and its note
-    /// replayed: opening the dialog runs ready, then open-push posts a reload
-    /// that runs ready again, and both states must show the same fetch result.
+    /// Target key (`repo|remote|branch`), finish time and note of the last
+    /// auto-fetch attempt. A duplicate fetch within the cooldown is skipped and
+    /// its note replayed: opening the dialog runs ready, then open-push posts a
+    /// reload that runs ready again, and both states must show the same fetch
+    /// result. The cooldown runs from the finish time so a slow or failed fetch
+    /// is not immediately retried by the next precheck; a failed fetch backs off
+    /// much longer than a successful one.
     last_fetch: Option<(String, u64, Option<FetchNote>)>,
 }
 
@@ -340,6 +379,95 @@ impl GerritPush {
         self.prefs = Some(prefs);
     }
 
+    /// Freshness of one cached probe result: a definitive answer is kept for a
+    /// day, an inconclusive one only briefly so a network blip is retried soon.
+    fn remote_kind_fresh(entry: &RemoteKindEntry, now: u64) -> bool {
+        let ttl = if entry.kind == RemoteKind::Unknown { REMOTE_UNKNOWN_TTL_MS } else { REMOTE_KIND_TTL_MS };
+        now.saturating_sub(entry.at) < ttl
+    }
+
+    fn remote_kind_cache(&mut self) -> Vec<RemoteKindEntry> {
+        if self.remote_kinds.is_none() {
+            let loaded = host::storage::get(REMOTE_KINDS_KEY)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Vec<RemoteKindEntry>>(&s).ok())
+                .unwrap_or_default();
+            self.remote_kinds = Some(loaded);
+        }
+        self.remote_kinds.clone().unwrap_or_default()
+    }
+
+    /// Cached probe result for a remote URL, when still fresh.
+    fn cached_remote_kind(&mut self, url: &str) -> Option<RemoteKind> {
+        let url = url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let now = now_ms();
+        self.remote_kind_cache()
+            .into_iter()
+            .find(|e| e.url == url && Self::remote_kind_fresh(e, now))
+            .map(|e| e.kind)
+    }
+
+    fn remember_remote_kind(&mut self, url: &str, kind: RemoteKind) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        let mut entries = self.remote_kind_cache();
+        entries.retain(|e| e.url != url);
+        entries.push(RemoteKindEntry { url: url.to_string(), kind, at: now_ms() });
+        if entries.len() > REMOTE_KINDS_LIMIT {
+            let drop_count = entries.len() - REMOTE_KINDS_LIMIT;
+            entries.drain(0..drop_count);
+        }
+        if let Ok(json) = serde_json::to_string(&entries) {
+            let _ = host::storage::set(REMOTE_KINDS_KEY, &json);
+        }
+        self.remote_kinds = Some(entries);
+    }
+
+    /// What the remote at `url` is: a fresh cached probe answer, otherwise a
+    /// live probe when `allow_probe`, otherwise `Unknown`. A failed or
+    /// inconclusive probe is cached as `Unknown` briefly and never blocks.
+    fn remote_kind(&mut self, repo: &str, url: &str, allow_probe: bool) -> RemoteKind {
+        let url = url.trim();
+        if url.is_empty() {
+            return RemoteKind::Unknown;
+        }
+        if let Some(kind) = self.cached_remote_kind(url) {
+            return kind;
+        }
+        if !allow_probe {
+            return RemoteKind::Unknown;
+        }
+        let started = now_ms();
+        let detection = probe::detect(repo, url);
+        host::log(
+            LogLevel::Info,
+            &format!(
+                "remote kind url={url} kind={:?} evidence={} ms={}",
+                detection.kind,
+                detection.evidence,
+                now_ms().saturating_sub(started)
+            ),
+        );
+        self.remember_remote_kind(url, detection.kind);
+        detection.kind
+    }
+
+    /// Blocked-state reason for a remote judged not Gerrit, probing when the
+    /// cache has no fresh answer yet.
+    fn push_blocked_reason(&mut self, repo: &str, remote: &str, url: &str) -> Option<String> {
+        if self.remote_kind(repo, url, true) == RemoteKind::NotGerrit {
+            Some(probe::not_gerrit_reason(remote, url))
+        } else {
+            None
+        }
+    }
+
     /// Dry-run precheck switch from Settings › Plugins (default on). Off skips
     /// every server-side precheck operation, including the amend-push gate.
     fn precheck_enabled(&self) -> bool {
@@ -355,8 +483,9 @@ impl GerritPush {
     /// when auto-fetch is on. Returns the notice for the dialog: None when the
     /// setting is off, the names are unsafe to pass to git, the remote has no
     /// such branch yet (a new branch, nothing to fetch), or the same target was
-    /// fetched less than FETCH_DEDUPE_MS ago. A failed fetch is only a warning
-    /// notice — the caller keeps using the locally known remote state.
+    /// fetched within its cooldown (FETCH_DEDUPE_MS after a success, the longer
+    /// FETCH_FAILURE_COOLDOWN_MS after a failure). A failed fetch is only a
+    /// warning notice — the caller keeps using the locally known remote state.
     fn auto_fetch(&mut self, repo: &str, remote: &str, branch: &str) -> Option<FetchNote> {
         if !self.auto_fetch_enabled() {
             return None;
@@ -368,7 +497,11 @@ impl GerritPush {
         let key = format!("{}|{}|{}", root_key(repo), remote, branch);
         let started = now_ms();
         if let Some((last_key, at, last_note)) = &self.last_fetch {
-            if *last_key == key && started.saturating_sub(*at) < FETCH_DEDUPE_MS {
+            let cooldown = match last_note {
+                Some(note) if !note.ok => FETCH_FAILURE_COOLDOWN_MS,
+                _ => FETCH_DEDUPE_MS,
+            };
+            if *last_key == key && started.saturating_sub(*at) < cooldown {
                 host::log(LogLevel::Info, "auto-fetch: skipped (same target fetched just now), note replayed");
                 return last_note.clone();
             }
@@ -387,12 +520,13 @@ impl GerritPush {
                 "failed",
             ),
         };
-        self.last_fetch = Some((key, started, note.clone()));
+        let finished = now_ms();
+        self.last_fetch = Some((key, finished, note.clone()));
         host::log(
             LogLevel::Info,
             &format!(
                 "auto-fetch repo={repo} remote={remote} branch={branch} outcome={outcome} ms={}",
-                now_ms().saturating_sub(started)
+                finished.saturating_sub(started)
             ),
         );
         note
@@ -485,17 +619,28 @@ impl GerritPush {
             return ComputedStatus { item, ahead: None, blocked: false };
         }
         let prefs = self.prefs();
-        let remote = choose_remote(&remotes, "", &prefs.last_remote);
+        let remote = choose_pushable_remote(&remotes, "", &prefs.last_remote, &mut |url| {
+            self.remote_kind(&repo, url, true)
+        });
         let remote_url = remote_url_of(&remotes, &remote);
+        let kind = self.remote_kind(&repo, &remote_url, true);
         host::log(
             LogLevel::Info,
-            &format!(
-                "refresh repo={repo} remote={remote} url={remote_url} kind={:?}",
-                gerrit::classify_remote(&remote, &remote_url)
-            ),
+            &format!("refresh repo={repo} remote={remote} url={remote_url} kind={kind:?}"),
         );
-        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url) {
-            return ComputedStatus { item: blocked_item(&reason), ahead: None, blocked: true };
+        if kind == RemoteKind::NotGerrit {
+            return ComputedStatus {
+                item: blocked_item(&probe::not_gerrit_reason(&remote, &remote_url)),
+                ahead: None,
+                blocked: true,
+            };
+        }
+        if kind == RemoteKind::Unknown {
+            return ComputedStatus {
+                item: unknown_item(&t!("remote_probe_failed_unconfirmed_not_blocked")),
+                ahead: None,
+                blocked: false,
+            };
         }
         let branch = match &info {
             Some(info) => info.branch.clone().unwrap_or_else(|| "HEAD".into()),
@@ -587,6 +732,7 @@ impl GerritPush {
         }
         let item = match &state.push_blocked {
             Some(reason) => blocked_item(reason),
+            None if state.remote_unknown => unknown_item(&t!("remote_probe_failed_unconfirmed_not_blocked")),
             None => {
                 let ahead = if state.base_found { Some(state.ahead_count) } else { None };
                 status_item_for(&state.repo, state.repos.len() > 1, &state.branch, &state.remote, &state.target, ahead)
@@ -700,7 +846,9 @@ impl GerritPush {
             state.fatal = Some(t!("repository_has_no_git_remote_configured_so_it"));
             return state;
         }
-        state.remote = choose_remote(&state.remotes, remote_override, &prefs.last_remote);
+        state.remote = choose_pushable_remote(&state.remotes, remote_override, &prefs.last_remote, &mut |url| {
+            self.remote_kind(&repo, url, true)
+        });
         state.branch = git::current_branch(&repo).unwrap_or_else(|_| "HEAD".into());
         match git::head_commit(&repo) {
             Ok(head) => state.head = head,
@@ -714,26 +862,40 @@ impl GerritPush {
         state.branches = git::branches(&repo, &state.remote);
         state.target = choose_target(target_override, &state.branch);
         let remote_url = remote_url_of(&state.remotes, &state.remote);
-        state.hook_hint = hook_hint(&remote_url);
-        state.push_blocked = gerrit::not_gerrit_reason(&state.remote, &remote_url);
-        // Auto-fetch refreshes <remote>/<target> before the commit list is read.
-        // A known non-Gerrit remote is never fetched (pushing is blocked there).
-        if state.push_blocked.is_none() {
-            state.fetch_note = self.auto_fetch(&repo, &state.remote, &state.target);
-        }
-        let base = git::base_commit(&repo, &state.remote, &state.target);
-        state.base_found = base.is_some();
-        let limit = if state.base_found { 100 } else { 30 };
-        state.commits = git::log_commits(&repo, base.as_deref(), limit).unwrap_or_default();
-        if state.base_found {
-            state.ahead_count =
-                git::ahead_count(&repo, base.as_deref()).unwrap_or(state.commits.len() as u32);
-            state.commits_truncated = state.ahead_count as usize > state.commits.len();
+        let kind = self.remote_kind(&repo, &remote_url, true);
+        state.push_blocked = if kind == RemoteKind::NotGerrit {
+            Some(probe::not_gerrit_reason(&state.remote, &remote_url))
         } else {
-            state.ahead_count = state.commits.len() as u32;
+            None
+        };
+        state.remote_unknown = kind == RemoteKind::Unknown;
+        // Gerrit-only work: a known non-Gerrit remote gets no commit-msg hook
+        // hint, no fetch and no commit list / ahead computation (pushing there
+        // is blocked; the window only shows the blocked reason). An unconfirmed
+        // remote (probe failed or timed out) also skips the implicit fetch:
+        // a server that just failed the probe would only stall the fetch on
+        // the same unreachable connect.
+        if state.push_blocked.is_none() {
+            state.hook_hint = hook_hint(&remote_url);
+            state.fetch_note = if kind == RemoteKind::Gerrit {
+                self.auto_fetch(&repo, &state.remote, &state.target)
+            } else {
+                None
+            };
+            let base = git::base_commit(&repo, &state.remote, &state.target);
+            state.base_found = base.is_some();
+            let limit = if state.base_found { 100 } else { 30 };
+            state.commits = git::log_commits(&repo, base.as_deref(), limit).unwrap_or_default();
+            if state.base_found {
+                state.ahead_count =
+                    git::ahead_count(&repo, base.as_deref()).unwrap_or(state.commits.len() as u32);
+                state.commits_truncated = state.ahead_count as usize > state.commits.len();
+            } else {
+                state.ahead_count = state.commits.len() as u32;
+            }
+            state.missing_change_ids =
+                state.commits.iter().filter(|c| !c.has_change_id).map(|c| c.hash.clone()).collect();
         }
-        state.missing_change_ids =
-            state.commits.iter().filter(|c| !c.has_change_id).map(|c| c.hash.clone()).collect();
         state.dirty_files = git::changed_files(&repo);
         state.pending = self.pending_view(&repo);
         if let Some(pending) = &mut state.pending {
@@ -790,11 +952,16 @@ impl GerritPush {
                 if state.fatal.is_none() {
                     let mut prefs = self.prefs();
                     prefs.last_repo = normalize_root(&state.repo);
-                    prefs.last_remote = state.remote.clone();
+                    // A known non-Gerrit remote can be browsed (it shows the
+                    // blocked state) but never becomes the remembered push remote.
+                    if state.push_blocked.is_none() {
+                        prefs.last_remote = state.remote.clone();
+                    }
                     self.save_prefs(prefs);
                     // Follow the dialog only while its target is the default
                     // (current branch); a typed target is a one-off push.
-                    if req.target.trim().is_empty() {
+                    let default_target = choose_target("", &state.branch);
+                    if req.target.trim().is_empty() || state.target == default_target {
                         self.apply_status_from_state(&state, ctx);
                     }
                 }
@@ -905,7 +1072,7 @@ impl GerritPush {
         if !remotes.iter().any(|r| r.name == remote) {
             return failed_result(req.id, t!("remote_does_not_exist", remote = remote), String::new(), None, None, started);
         }
-        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
+        if let Some(reason) = self.push_blocked_reason(&repo, &remote, &remote_url_of(&remotes, &remote)) {
             return failed_result(req.id, reason, String::new(), None, None, started);
         }
         if let Some(tip_hash) = tip.as_deref() {
@@ -1162,7 +1329,7 @@ impl GerritPush {
         if !remotes.iter().any(|r| r.name == remote) {
             return fail(t!("remote_does_not_exist", remote = remote));
         }
-        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
+        if let Some(reason) = self.push_blocked_reason(&repo, &remote, &remote_url_of(&remotes, &remote)) {
             return fail(reason);
         }
         let Some(draft) = self.pending.clone() else {
@@ -1442,7 +1609,7 @@ impl GerritPush {
         if !remotes.iter().any(|r| r.name == remote) {
             return fail(t!("remote_does_not_exist", remote = remote));
         }
-        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
+        if let Some(reason) = self.push_blocked_reason(&repo, &remote, &remote_url_of(&remotes, &remote)) {
             return fail(reason);
         }
         let head = match git::head_commit(&repo) {
@@ -1779,18 +1946,24 @@ impl GerritPush {
             return fail(t!("remote_does_not_exist", remote = remote));
         }
         let url = remote_url_of(&remotes, &remote);
-        if let Some(reason) = gerrit::not_gerrit_reason(&remote, &url) {
-            return fail(reason);
+        let kind = self.remote_kind(&repo, &url, true);
+        if kind == RemoteKind::NotGerrit {
+            return fail(probe::not_gerrit_reason(&remote, &url));
         }
         let tip = match gerrit::parse_tip(form.tip.as_deref()) {
             Ok(t) => t,
             Err(e) => return fail(e),
         };
-        // Auto-fetch before reading the local base; a fetch that moves
-        // <remote>/<target> is reported as baseChanged so the page reloads the
-        // commit list instead of showing verdicts for a stale range.
+        let ssh_remote = precheck::parse_ssh_target(&url).is_some();
+        // Only a confirmed Gerrit over SSH can be prechecked: an HTTP remote
+        // has no SSH query channel, and an unconfirmed remote (probe failed or
+        // timed out) skips both the implicit fetch and the query instead of
+        // stalling on an unreachable server. Auto-fetch runs before the base
+        // is read; a fetch that moves <remote>/<target> is reported as
+        // baseChanged so the page reloads the commit list.
+        let queryable = ssh_remote && kind == RemoteKind::Gerrit;
         let base_before = git::base_commit(&repo, &remote, &built.branch);
-        let fetch_note = self.auto_fetch(&repo, &remote, &built.branch);
+        let fetch_note = if queryable { self.auto_fetch(&repo, &remote, &built.branch) } else { None };
         let base = match &fetch_note {
             Some(n) if n.ok => git::base_commit(&repo, &remote, &built.branch),
             _ => base_before.clone(),
@@ -1808,7 +1981,11 @@ impl GerritPush {
             task.report(0, Some(1), Some(m));
             !task.is_cancelled()
         };
-        let (queried, reason): (Option<Vec<precheck::ChangeInfo>>, Option<String>) = if ids.is_empty() {
+        let (queried, reason): (Option<Vec<precheck::ChangeInfo>>, Option<String>) = if !ssh_remote {
+            (None, Some(t!("remote_not_ssh_address_gerrit_server_status_cannot")))
+        } else if !queryable {
+            (None, Some(t!("remote_unconfirmed_skip_gerrit_query")))
+        } else if ids.is_empty() {
             (Some(Vec::new()), None)
         } else {
             match precheck::query_changes(&url, &ids, &mut progress) {
@@ -2080,6 +2257,38 @@ fn choose_remote(remotes: &[RemoteInfo], override_name: &str, last: &str) -> Str
         }
     }
     remotes.first().map(|r| r.name.clone()).unwrap_or_default()
+}
+
+/// `choose_remote` for the push window and status bar: when no explicit remote
+/// is requested, a remembered remote that was probed as non-Gerrit
+/// (for example a `gitlab` remote saved before it was recognized) never
+/// becomes the default — the first pushable remote in the usual preference
+/// order wins. An explicit choice is honored so the window can show its
+/// blocked state. Repositories whose remotes are all non-Gerrit keep the
+/// original choice (and stay blocked).
+fn choose_pushable_remote(
+    remotes: &[RemoteInfo],
+    override_name: &str,
+    last: &str,
+    kind_of: &mut dyn FnMut(&str) -> RemoteKind,
+) -> String {
+    let chosen = choose_remote(remotes, override_name, last);
+    if !override_name.trim().is_empty() {
+        return chosen;
+    }
+    if kind_of(&remote_url_of(remotes, &chosen)) != RemoteKind::NotGerrit {
+        return chosen;
+    }
+    let pushable: Vec<RemoteInfo> = remotes
+        .iter()
+        .filter(|r| kind_of(&remote_url_of(remotes, &r.name)) != RemoteKind::NotGerrit)
+        .cloned()
+        .collect();
+    if pushable.is_empty() {
+        chosen
+    } else {
+        choose_remote(&pushable, "", last)
+    }
 }
 
 /// The target branch defaults to the branch the repository is currently on
@@ -2537,6 +2746,42 @@ mod tests {
     }
 
     #[test]
+    fn blocked_remote_never_becomes_the_default_but_explicit_choice_is_honored() {
+        let remotes = vec![
+            RemoteInfo {
+                name: "gitlab".into(),
+                fetch_url: "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git".into(),
+                push_url: "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git".into(),
+            },
+            RemoteInfo {
+                name: "origin".into(),
+                fetch_url: "ssh://u@47.109.61.119:29418/kaitian/jxc".into(),
+                push_url: "ssh://u@47.109.61.119:29418/kaitian/jxc".into(),
+            },
+        ];
+        let blocked = [
+            "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git",
+            "https://github.com/a/b.git",
+        ];
+        let mut kind_of = |url: &str| {
+            if blocked.contains(&url) { RemoteKind::NotGerrit } else { RemoteKind::Gerrit }
+        };
+        // A remembered blocked remote is skipped for the default choice.
+        assert_eq!(choose_pushable_remote(&remotes, "", "gitlab", &mut kind_of), "origin");
+        assert_eq!(choose_pushable_remote(&remotes, "", "", &mut kind_of), "origin");
+        // An explicit pick is honored so the window can show its blocked state.
+        assert_eq!(choose_pushable_remote(&remotes, "gitlab", "origin", &mut kind_of), "gitlab");
+        // All-non-Gerrit repositories keep their choice and stay blocked.
+        assert_eq!(choose_pushable_remote(&remotes[..1], "", "gitlab", &mut kind_of), "gitlab");
+        let github_only = vec![RemoteInfo {
+            name: "origin".into(),
+            fetch_url: "https://github.com/a/b.git".into(),
+            push_url: "https://github.com/a/b.git".into(),
+        }];
+        assert_eq!(choose_pushable_remote(&github_only, "", "", &mut kind_of), "origin");
+    }
+
+    #[test]
     fn preview_reports_ref_and_validation_errors() {
         let form = PushForm {
             target: "master".into(),
@@ -2978,6 +3223,12 @@ mod tests {
                 out(0, "", "")
             } else if joined.contains("status --porcelain") {
                 out(0, "", "")
+            } else if joined.contains("ls-remote") {
+                if url.contains("github") {
+                    out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\n", "")
+                } else {
+                    out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n", "")
+                }
             } else {
                 out(1, "", "unexpected git call")
             }
@@ -2998,8 +3249,14 @@ mod tests {
         assert!(tooltip.contains("feature-6.7"), "{tooltip}");
         assert!(tooltip.contains("origin/feature-6.7"), "{tooltip}");
         let runs = host.process_runs();
-        assert_eq!(runs.len(), 1, "status refresh should only run git remote -v: {runs:?}");
+        assert_eq!(runs.len(), 2, "status refresh only runs git remote -v plus the one-time probe: {runs:?}");
         assert!(runs[0].args.iter().any(|a| a == "remote"), "{runs:?}");
+        assert!(runs[1].args.iter().any(|a| a == "ls-remote"), "{runs:?}");
+        // Once the probe result is cached, later refreshes no longer touch the remote.
+        plugin.update_status_item(&host.invocation());
+        let after = host.process_runs();
+        assert_eq!(after.len(), 3, "a cached probe result must not be probed again: {after:?}");
+        assert!(after[2].args.iter().any(|a| a == "remote"), "{after:?}");
     }
 
     #[test]
@@ -3657,7 +3914,9 @@ mod tests {
             let out = |status: i32, stdout: &str, stderr: &str| {
                 Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
             };
-            if joined.contains("--restore") {
+            if joined.contains("gerrit version") {
+                out(0, "gerrit version 3.9.7\n", "")
+            } else if joined.contains("--restore") {
                 *rstate.borrow_mut() = true;
                 out(0, "", "")
             } else if joined.contains("query") {
@@ -3802,7 +4061,14 @@ mod tests {
         let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
         assert!(result.contains("\"ok\":true"), "{result}");
         assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "--amend")));
-        assert!(!host.process_runs().iter().any(|r| r.program == "ssh"), "{:?}", host.process_runs());
+        assert!(
+            !host
+                .process_runs()
+                .iter()
+                .any(|r| r.program == "ssh" && r.args.iter().any(|a| matches!(a.as_str(), "query" | "--restore"))),
+            "precheck off: only the remote-kind probe may use ssh: {:?}",
+            host.process_runs()
+        );
     }
 
     #[test]
@@ -4140,7 +4406,9 @@ mod tests {
             let ssh_json = ssh_json.to_string();
             host.on_process("ssh", move |args, _stdin| {
                 let joined = args.join(" ");
-                if joined.contains("query") {
+                if joined.contains("gerrit version") {
+                    Ok(ProcessOutput { status: Some(0), stdout: "gerrit version 3.9.7\n".into(), stderr: String::new() })
+                } else if joined.contains("query") {
                     Ok(ProcessOutput { status: Some(0), stdout: ssh_json.clone(), stderr: String::new() })
                 } else {
                     Ok(ProcessOutput { status: Some(1), stdout: String::new(), stderr: "unexpected ssh call".into() })
@@ -4239,6 +4507,14 @@ mod tests {
                 out(0, "", "")
             } else if joined.contains("status --porcelain") {
                 out(0, "", "")
+            } else if joined.contains("ls-remote") {
+                if remote_line.contains("192.0.2.1") {
+                    out(128, "", "fatal: unable to connect\n")
+                } else if remote_line.contains("github") {
+                    out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\n", "")
+                } else {
+                    out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n", "")
+                }
             } else {
                 out(1, "", "unexpected git call")
             }
@@ -4246,7 +4522,7 @@ mod tests {
         host
     }
 
-    const GERRIT_REMOTE_LINES: &str =
+   const GERRIT_REMOTE_LINES: &str =
         "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n";
 
     #[test]
@@ -4334,6 +4610,155 @@ mod tests {
         assert!(state.push_blocked.is_some());
         assert!(state.fetch_note.is_none());
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "fetch")));
+    }
+
+    /// Mock with a self-hosted GitLab remote (named gitlab, port 9022) and a
+    /// Gerrit remote (origin, port 29418) on the same repository.
+    fn install_two_remote_mock() -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:git", "storage", "vcs.read", "events"]);
+        host.set_project_root(Some("/work/proj"));
+        host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/work/proj".into(),
+            branch: Some("feature-6.7".into()),
+            upstream: Some("origin/feature-6.7".into()),
+            ahead: 2,
+            remotes: vec![
+                ("gitlab".into(), "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git".into()),
+                ("origin".into(), "ssh://u@47.109.61.119:29418/kaitian/jxc".into()),
+            ],
+            ..Default::default()
+        }]);
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(
+                    0,
+                    "gitlab\tssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git (fetch)\ngitlab\tssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git (push)\norigin\tssh://u@47.109.61.119:29418/kaitian/jxc (fetch)\norigin\tssh://u@47.109.61.119:29418/kaitian/jxc (push)\n",
+                    "",
+                )
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains(" fetch ") {
+                out(0, "", "")
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "feature-6.7\n", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "")
+            } else if joined.contains("for-each-ref") {
+                if joined.contains("refs/heads") {
+                    out(0, "feature-6.7\nmaster\n", "")
+                } else {
+                    out(0, "", "")
+                }
+            } else if joined.contains("refs/remotes/origin/feature-6.7") {
+                out(0, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n", "")
+            } else if joined.contains("rev-list --count") {
+                out(0, "2\n", "")
+            } else if joined.contains(" log ") {
+                out(0, "", "")
+            } else if joined.contains("status --porcelain") {
+                out(0, "", "")
+            } else if joined.contains("ls-remote") {
+                if joined.contains("gitlab.mygjp.com.cn") {
+                    out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\n", "")
+                } else {
+                    out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n", "")
+                }
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+   #[test]
+   fn switching_to_a_gitlab_remote_blocks_push_and_never_becomes_the_default() {
+        let host = install_two_remote_mock();
+        let mut plugin = GerritPush::default();
+        // A remembered blocked remote (saved by an older build) is skipped for
+        // the default choice: the Gerrit remote wins.
+        let legacy = Prefs { last_remote: "gitlab".into(), ..Default::default() };
+        let state = plugin.build_state(&host.invocation(), &legacy, "", "", "");
+        assert_eq!(state.remote, "origin");
+        assert!(state.push_blocked.is_none(), "{:?}", state.push_blocked);
+        assert!(state.fetch_note.is_some());
+        assert!(state.base_found);
+        // An explicit switch to gitlab shows the blocked state: no fetch, no
+        // hook hint and no commit list for a refs/for/ push that cannot happen.
+        let fetches = |host: &openidea_plugin::mock::MockHost| {
+            host.process_runs()
+                .into_iter()
+                .filter(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch"))
+                .count()
+        };
+        let before = fetches(&host);
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "gitlab", "feature-6.7");
+        assert_eq!(state.remote, "gitlab");
+        let reason = state.push_blocked.expect("gitlab remote is blocked");
+        assert!(reason.contains("gitlab.mygjp.com.cn"), "{reason}");
+        assert!(state.fetch_note.is_none());
+        assert!(state.hook_hint.is_empty());
+        assert!(state.commits.is_empty());
+        assert!(!state.base_found);
+        assert_eq!(fetches(&host), before, "a blocked remote must not be fetched");
+        // The backend refuses the push before any git push runs.
+        let form = PushForm {
+            repo: "/work/proj".into(),
+            remote: "gitlab".into(),
+            target: "feature-6.7".into(),
+            ..Default::default()
+        };
+        let result = plugin.push_response(&PushReq { id: 7, form }, &host.invocation());
+        assert!(!result.ok);
+        assert!(result.error.unwrap_or_default().contains("gitlab.mygjp.com.cn"));
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")));
+    }
+
+    #[test]
+    fn refresh_does_not_remember_a_blocked_remote_and_follows_default_target_status() {
+        let host = install_two_remote_mock();
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"refresh","id":1,"repo":"/work/proj","remote":"gitlab","target":"feature-6.7"}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let state = messages
+            .iter()
+            .find(|m| m.contains("\"reason\":\"refresh\""))
+            .expect("refresh state posted");
+        assert!(state.contains("\"remote\":\"gitlab\""), "{state}");
+        assert!(state.contains("\"pushBlocked\":\""), "{state}");
+        let saved = host.storage().get("prefs").cloned().unwrap_or_default();
+        assert!(!saved.contains("\"lastRemote\":\"gitlab\""), "{saved}");
+        assert!(saved.contains("\"lastRepo\":\"/work/proj\""), "{saved}");
+        // Switching back to the Gerrit remote (target == current branch) also
+        // refreshes the window status item although a target string was sent.
+        plugin.handle_message(
+            r#"{"op":"refresh","id":2,"repo":"/work/proj","remote":"origin","target":"feature-6.7"}"#,
+            &host.invocation(),
+        );
+        let saved = host.storage().get("prefs").cloned().unwrap_or_default();
+        assert!(saved.contains("\"lastRemote\":\"origin\""), "{saved}");
+        let item = host.status_items().get("gerrit-push").cloned().expect("status item");
+        assert_eq!(item.text, "Gerrit ⇡ 2");
+    }
+
+    #[test]
+    fn status_bar_skips_a_remembered_blocked_remote() {
+        let host = install_two_remote_mock();
+        let mut plugin = GerritPush::default();
+        plugin.prefs = Some(Prefs { last_remote: "gitlab".into(), ..Default::default() });
+        plugin.update_status_item(&host.invocation());
+        let item = host.status_items().get("gerrit-push").cloned().expect("status item");
+        assert_eq!(item.text, "Gerrit ⇡ 2", "{:?}", item);
     }
 
     #[test]
@@ -4431,8 +4856,13 @@ mod tests {
                 out(1, "", "unexpected git call")
             }
         });
-        host.on_process("ssh", |_args, _stdin| {
-            Ok(ProcessOutput { status: Some(0), stdout: SSH_ABANDONED.replace("ABANDONED", "NEW"), stderr: String::new() })
+        host.on_process("ssh", |args, _stdin| {
+            let stdout = if args.join(" ").contains("gerrit version") {
+                "gerrit version 3.9.7\n".to_string()
+            } else {
+                SSH_ABANDONED.replace("ABANDONED", "NEW")
+            };
+            Ok(ProcessOutput { status: Some(0), stdout, stderr: String::new() })
         });
         let mut plugin = GerritPush::default();
         plugin.handle_message(PRECHECK_MSG, &host.invocation());
@@ -4478,5 +4908,289 @@ mod tests {
         drop(guard);
         let zh_item = status_item_for("repo", false, "feature", "origin", "master", Some(2));
         assert!(zh_item.tooltip.unwrap_or_default().contains("领先"));
+    }
+
+    /// Host for the remote-kind probe tests: records every spawned program,
+    /// answers through the handlers, and grants storage for the probe cache.
+    fn probe_host(capabilities: &[&str]) -> openidea_plugin::mock::MockHost {
+        openidea_plugin::mock::MockHost::install().with_capabilities(capabilities)
+    }
+
+    #[test]
+    fn ssh_gerrit_version_identifies_gerrit_and_is_cached() {
+        use openidea_plugin::ProcessOutput;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = probe_host(&["process:git", "process:ssh", "storage"]);
+        let ssh_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls = ssh_calls.clone();
+        host.on_process("ssh", move |args, _stdin| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert!(args.iter().any(|a| a == "version"), "{args:?}");
+            Ok(ProcessOutput { status: Some(0), stdout: "gerrit version 3.9.7\n".into(), stderr: String::new() })
+        });
+        let mut plugin = GerritPush::default();
+        let url = "ssh://u@gerrit.example.com:29418/team/proj.git";
+        assert_eq!(plugin.remote_kind("/work/proj", url, true), RemoteKind::Gerrit);
+        assert_eq!(plugin.remote_kind("/work/proj", url, true), RemoteKind::Gerrit);
+        assert_eq!(ssh_calls.load(Ordering::SeqCst), 1, "the second lookup must use the cache");
+        assert!(
+            !host.process_runs().iter().any(|r| r.program == "git"),
+            "an SSH-answered Gerrit needs no git probe"
+        );
+    }
+
+    #[test]
+    fn ssh_non_gerrit_answer_marks_the_remote_and_skips_ls_remote() {
+        use openidea_plugin::ProcessOutput;
+
+        let host = probe_host(&["process:git", "process:ssh", "storage"]);
+        host.on_process("ssh", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "Hi u! You've successfully authenticated, but GitHub does not provide shell access.\n".into(),
+            })
+        });
+        let mut plugin = GerritPush::default();
+        let reason = plugin
+            .push_blocked_reason("/work/proj", "origin", "git@git.example.com:u/proj.git")
+            .expect("blocked");
+        assert!(reason.contains("git.example.com"), "{reason}");
+        assert!(
+            !host.process_runs().iter().any(|r| r.program == "git"),
+            "no ls-remote fallback after an SSH answer"
+        );
+    }
+
+    #[test]
+    fn ssh_transport_failure_falls_back_to_ls_remote() {
+        use openidea_plugin::ProcessOutput;
+
+        let host = probe_host(&["process:git", "process:ssh", "storage"]);
+        host.on_process("ssh", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(255),
+                stdout: String::new(),
+                stderr: "ssh: connect to host gerrit.example.com port 29418: Connection refused\n".into(),
+            })
+        });
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            assert!(joined.contains("ls-remote"), "{joined}");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "1111111111111111111111111111111111111111\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = GerritPush::default();
+        let kind = plugin.remote_kind("/work/proj", "ssh://u@gerrit.example.com:29418/team/proj.git", true);
+        assert_eq!(kind, RemoteKind::Gerrit);
+        assert!(host.process_runs().iter().any(|r| r.program == "ssh"));
+        assert!(host
+            .process_runs()
+            .iter()
+            .any(|r| r.program == "git" && r.args.iter().any(|a| a == "ls-remote")));
+    }
+
+    #[test]
+    fn ls_remote_plain_refs_without_gerrit_namespaces_marks_not_gerrit() {
+        use openidea_plugin::ProcessOutput;
+
+        let host = probe_host(&["process:git", "storage"]);
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            assert!(joined.contains("ls-remote"), "{joined}");
+            // The cheap query sees HEAD but no Gerrit refs; the change-ref query is empty.
+            let stdout = if joined.contains("refs/changes/*") {
+                String::new()
+            } else {
+                "0123456789abcdef0123456789abcdef01234567\tHEAD\n".to_string()
+            };
+            Ok(ProcessOutput { status: Some(0), stdout, stderr: String::new() })
+        });
+        let mut plugin = GerritPush::default();
+        let reason = plugin
+            .push_blocked_reason("/work/proj", "origin", "https://git.example.com/u/proj.git")
+            .expect("blocked");
+        assert!(reason.contains("git.example.com"), "{reason}");
+        let runs = host.process_runs();
+        assert_eq!(runs.len(), 2, "cheap refs first, change refs second: {runs:?}");
+        assert!(!runs[0].args.iter().any(|a| a == "refs/changes/*"), "{runs:?}");
+        assert!(runs[1].args.iter().any(|a| a == "refs/changes/*"), "{runs:?}");
+    }
+
+    #[test]
+    fn failed_probe_stays_unknown_and_does_not_block() {
+        use openidea_plugin::ProcessOutput;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = probe_host(&["process:git", "storage"]);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        host.on_process("git", move |_args, _stdin| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(ProcessOutput { status: Some(128), stdout: String::new(), stderr: "fatal: Authentication failed\n".into() })
+        });
+        let mut plugin = GerritPush::default();
+        let url = "https://git.internal.example.com/team/proj.git";
+        assert!(plugin.push_blocked_reason("/work/proj", "origin", url).is_none());
+        assert_eq!(plugin.remote_kind("/work/proj", url, true), RemoteKind::Unknown);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the inconclusive answer is cached briefly");
+    }
+
+    #[test]
+    fn local_path_remote_is_not_probed() {
+        let host = probe_host(&["process:git", "process:ssh", "storage"]);
+        let mut plugin = GerritPush::default();
+        assert_eq!(plugin.remote_kind("/work/proj", "/srv/git/proj.git", true), RemoteKind::Unknown);
+        assert_eq!(plugin.remote_kind("/work/proj", "C:\\repos\\proj", true), RemoteKind::Unknown);
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn unknown_remote_probe_failure_marks_status_without_blocking() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:git", "storage", "vcs.read", "events"]);
+        host.set_project_root(Some("/work/proj"));
+        host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/work/proj".into(),
+            branch: Some("master".into()),
+            ahead: 3,
+            remotes: vec![("origin".into(), "https://git.example.com/u/proj.git".into())],
+            ..Default::default()
+        }]);
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("remote -v") {
+                out(0, "origin\thttps://git.example.com/u/proj.git (fetch)\norigin\thttps://git.example.com/u/proj.git (push)\n", "")
+            } else if joined.contains("ls-remote") {
+                out(128, "", "fatal: unable to access 'https://git.example.com/u/proj.git/': Recv failure: Connection was reset\n")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        let item = host.status_items()["gerrit-push"].clone();
+        assert_eq!(item.text, "Gerrit ?");
+        let tooltip = item.tooltip.unwrap_or_default();
+        assert!(tooltip.contains("无法确认"), "{tooltip}");
+        // A failed probe never blocks pushing.
+        let url = "https://git.example.com/u/proj.git";
+        assert_eq!(plugin.remote_kind("/work/proj", url, true), RemoteKind::Unknown);
+        assert!(plugin.push_blocked_reason("/work/proj", "origin", url).is_none());
+    }
+
+    #[test]
+    fn builtin_non_gerrit_host_skips_all_probes() {
+        let host = probe_host(&["process:git", "process:ssh", "storage"]);
+        let mut plugin = GerritPush::default();
+        for url in ["https://github.com/u/proj.git", "git@github.com:u/proj.git"] {
+            let reason = plugin.push_blocked_reason("/work/proj", "origin", url).expect("blocked");
+            assert!(reason.contains("github.com"), "{reason}");
+        }
+        assert!(host.process_runs().is_empty(), "built-in hosts need no probe: {:?}", host.process_runs());
+    }
+
+    #[test]
+    fn failed_auto_fetch_is_not_retried_within_the_failure_cooldown() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 128, "fatal: unable to connect\n");
+        let mut plugin = GerritPush::default();
+        let first = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        let note = first.fetch_note.expect("failure note");
+        assert!(note.text.contains("unable to connect"), "{}", note.text);
+        let second = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(second.fetch_note.is_some());
+        let fetches = host
+            .process_runs()
+            .into_iter()
+            .filter(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch"))
+            .count();
+        assert_eq!(fetches, 1, "a just-failed fetch must not run again inside the cooldown");
+    }
+
+    #[test]
+    fn unknown_remote_skips_auto_fetch_when_dialog_opens() {
+        let remote = "origin\thttp://192.0.2.1/foo.git (fetch)\norigin\thttp://192.0.2.1/foo.git (push)\n";
+        let host = install_state_mock(remote, 0, "");
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_none(), "{:?}", state.fatal);
+        assert!(state.remote_unknown, "probe failure leaves the remote unconfirmed");
+        assert!(state.push_blocked.is_none(), "{:?}", state.push_blocked);
+        assert!(state.fetch_note.is_none(), "an unconfirmed remote must not run the implicit fetch");
+        assert!(
+            !host.process_runs().iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch")),
+            "no git fetch for an unconfirmed remote"
+        );
+    }
+
+    #[test]
+    fn precheck_on_unconfirmed_ssh_remote_skips_query_and_fetch() {
+        let host = install_precheck_mock(false, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"available\":false"), "{result}");
+        assert!(result.contains("探测失败"), "{result}");
+        assert!(result.contains("\"verdict\":\"unchecked\""), "{result}");
+        assert!(
+            !host.process_runs().iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch")),
+            "an unconfirmed remote must not run the implicit precheck fetch"
+        );
+        assert!(!host.process_runs().iter().any(|r| r.program == "ssh"), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn precheck_on_http_remote_skips_fetch_and_reports_unavailable() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(0, "origin\thttps://example.com/proj.git (fetch)\norigin\thttps://example.com/proj.git (push)\n", "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("ls-remote") {
+                out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n", "")
+            } else if joined.contains("rev-parse --verify --quiet refs/remotes/") {
+                out(1, "", "")
+            } else if joined.contains(" log ") {
+                out(0, "1111111111111111111111111111111111111111\x1f1111111\x1fA\x1fa@x.com\x1f2026-12-24T10:00:00+08:00\x1ffeat: x\x1ffeat: x\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\x1e", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(
+            r#"{"op":"precheck","id":9,"form":{"repo":"/work/proj","remote":"origin","target":"master"}}"#,
+            &host.invocation(),
+        );
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
+        assert!(result.contains("\"available\":false"), "{result}");
+        assert!(result.contains("不是 SSH 地址"), "{result}");
+        assert!(result.contains("\"verdict\":\"unchecked\""), "{result}");
+        assert!(
+            !host.process_runs().iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch")),
+            "an HTTP remote must not run the implicit precheck fetch"
+        );
     }
 }

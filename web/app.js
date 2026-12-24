@@ -370,6 +370,10 @@
     const sel = s.sel || {};
     const commitMode = s.mode === "commit";
     const commits = sel.commits || [];
+    // Known non-Gerrit remote: only the blocked reason is shown (footer +
+    // preview error). Commit-card notices, counts and the precheck row all
+    // describe a refs/for/ push that cannot happen, so they stay hidden.
+    const blocked = !!sel.pushBlocked;
     el.commitList.innerHTML = "";
     el.commitsNotice.innerHTML = "";
     const oldPanel = el.commitsCard.querySelector(".amend-confirm");
@@ -381,7 +385,7 @@
       s.amendSel = null;
     }
     renderCommitsMeta(sel, commitMode);
-    if (!sel.baseFound && commits.length) {
+    if (!sel.baseFound && commits.length && !blocked) {
       el.commitsNotice.appendChild(
         noticeNode(
           "warn",
@@ -389,7 +393,7 @@
         )
       );
     }
-    if (sel.commitsTruncated && commits.length) {
+    if (sel.commitsTruncated && commits.length && !blocked) {
       el.commitsNotice.appendChild(
         noticeNode(
           "warn",
@@ -399,7 +403,7 @@
         )
       );
     }
-    if (sel.branch === "HEAD") {
+    if (sel.branch === "HEAD" && !blocked) {
       el.commitsNotice.appendChild(noticeNode("warn", I18N.t("detached_head_selected_commit_will_be_pushed")));
     }
     if (sel.dirtyFiles > 0 && !commitMode) {
@@ -446,7 +450,7 @@
     const included = commitMode ? commits.slice() : includedCommits();
     const missing = included.filter((c) => !c.hasChangeId);
 
-    if (missing.length) {
+    if (missing.length && !blocked) {
       const box = document.createElement("div");
       box.className = "notice warn";
       const icon = document.createElement("span");
@@ -536,7 +540,7 @@
     }
 
     // Dry-run precheck row + closed-change recovery (server state via SSH).
-    if (commits.length && !s.amendConfirm) {
+    if (commits.length && !s.amendConfirm && !blocked) {
       el.commitsNotice.appendChild(precheckRow());
       const closed = closedIncluded();
       // Closed changes raise no panel inside the form any more: clicking push
@@ -565,8 +569,8 @@
           included: sel.commitsTruncated ? includedCount() : included.length,
           total: sel.commitsTruncated ? aheadTotal : commits.length,
         });
-      if (missing.length) summary += I18N.t("missing_change_id", { count: missing.length });
-      setText(el.commitSummary, summary);
+      if (missing.length && !blocked) summary += I18N.t("missing_change_id", { count: missing.length });
+      setText(el.commitSummary, blocked ? "" : summary);
     } else {
       setText(el.commitSummary, "");
     }
@@ -645,7 +649,7 @@
       el.commitList.appendChild(row);
     });
 
-    if (!commits.length && !commitMode) {
+    if (!commits.length && !commitMode && !blocked) {
       const empty = document.createElement("div");
       empty.className = "empty-commits";
       empty.textContent = I18N.t("no_commits_push_current_branch_not_ahead", { remote: sel.remote || "origin", target: sel.target || "master" });
@@ -993,15 +997,32 @@
 
   function requestPreview() {
     if (!s.sel || s.sel.fatal || s.fatal) return;
+    clearTimeout(previewTimer);
+    if (s.sel.pushBlocked) {
+      // Known non-Gerrit remote: never build a refs/for/ preview; show the
+      // blocked reason in the preview error line and drop any in-flight one.
+      s.previewId += 1;
+      s.previewPending = false;
+      s.preview = { destination: "", command: "", error: s.sel.pushBlocked };
+      updatePreviewUI();
+      updatePushEnabled();
+      return;
+    }
     s.previewPending = true;
     updatePushEnabled();
-    clearTimeout(previewTimer);
     previewTimer = setTimeout(sendPreview, 110);
   }
 
   function sendPreview() {
     if (!s.sel || s.sel.fatal || s.fatal) {
       s.previewPending = false;
+      return;
+    }
+    if (s.sel.pushBlocked) {
+      s.previewPending = false;
+      s.preview = { destination: "", command: "", error: s.sel.pushBlocked };
+      updatePreviewUI();
+      updatePushEnabled();
       return;
     }
     const id = ++s.previewId;
@@ -1042,6 +1063,11 @@
   }
 
   function reload() {
+    // A state load is already in flight (initial page ready, or the reload an
+    // open-push posts right after the page sends ready): ignore duplicate
+    // reload/ready bursts so the backend is not asked to build the same state
+    // (and run auto-fetch/precheck) twice.
+    if (s.loading) return;
     s.loading = true;
     s.fatal = null;
     s.pushing = false;
@@ -1082,6 +1108,11 @@
     if (msg.reason === "refresh") {
       if (typeof msg.id !== "number" || msg.id !== s.activeRefreshId) return;
       s.activeRefreshId = -1;
+      // Verdicts belong to the previous remote / base / branch: drop them and
+      // invalidate any precheck still in flight before the new state renders.
+      s.precheck = null;
+      s.precheckRunning = false;
+      s.precheckSeq += 1;
     }
     if (st.lang) I18N.setLang(st.lang);
     s.loading = false;
@@ -1229,6 +1260,14 @@
   function sendPrecheck() {
     if (!s.sel || s.sel.fatal || s.fatal) return;
     if (s.sel && s.sel.precheckEnabled === false) return;
+    if (s.sel.pushBlocked) {
+      // A non-Gerrit remote has no Gerrit Change to query.
+      s.precheck = null;
+      s.precheckRunning = false;
+      renderCommits();
+      updatePushEnabled();
+      return;
+    }
     if (!((s.sel.commits || []).length)) {
       s.precheck = null;
       s.precheckRunning = false;
