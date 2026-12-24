@@ -933,7 +933,9 @@ impl GerritPush {
             "ready" => {
                 host::log(LogLevel::Info, "dialog ready: loading state");
                 let prefs = self.prefs();
-                let _task = host::begin_task("Gerrit Push", false);
+                // Loading/refreshing the dialog is not a push: label the task as a
+                // status refresh so the bottom-right progress does not read "Gerrit Push".
+                let _task = host::begin_task(&t!("gerrit_status_refresh"), false);
                 let started = now_ms();
                 let state = self.build_state(ctx, &prefs, "", "", "");
                 host::log(LogLevel::Info, &format!("dialog ready: state built ms={}", now_ms().saturating_sub(started)));
@@ -945,7 +947,7 @@ impl GerritPush {
             "refresh" => {
                 let req: RefreshReq = serde_json::from_value(value).unwrap_or_default();
                 let prefs = self.prefs();
-                let _task = host::begin_task("Gerrit Push", false);
+                let _task = host::begin_task(&t!("gerrit_status_refresh"), false);
                 let started = now_ms();
                 let state = self.build_state(ctx, &prefs, &req.repo, &req.remote, &req.target);
                 host::log(LogLevel::Info, &format!("dialog refresh: state built ms={}", now_ms().saturating_sub(started)));
@@ -2536,7 +2538,7 @@ impl Plugin for GerritPush {
                 // reveal_view recreates the dialog webview when it was closed; while the
                 // host is busy after a settings change that can exceed the 5 s command
                 // budget, so borrow the background budget like the ready handler does.
-                let _task = host::begin_task("Gerrit Push", false);
+                let _task = host::begin_task(&t!("gerrit_status_refresh"), false);
                 if ctx.project().is_none() {
                     return Err(Error::Failed(t!("open_project_first")));
                 }
