@@ -18,26 +18,26 @@
       </svg>
       <div class="brand-text">
         <div class="title">Gerrit Push</div>
-        <div class="subtitle" id="repoPath" title="">正在读取…</div>
+        <div class="subtitle" id="repoPath" title="" data-i18n="loading">正在读取…</div>
       </div>
     </div>
-    <button class="icon-btn" id="btnRefresh" type="button" title="重新读取分支与提交">
+    <button class="icon-btn" id="btnRefresh" type="button" title="重新读取分支与提交" data-i18n-title="reload_branches_commits">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span>刷新</span>
+      <span data-i18n="refresh">刷新</span>
     </button>
   </header>
 
   <div id="loading" class="center-panel">
     <div class="spinner"></div>
-    <p>正在读取仓库信息…</p>
+    <p data-i18n="loading_repository_info">正在读取仓库信息…</p>
   </div>
 
   <div id="fatal" class="center-panel hidden">
     <div class="fatal-mark">!</div>
-    <h2>无法打开推送窗口</h2>
+    <h2 data-i18n="cannot_open_push_dialog">无法打开推送窗口</h2>
     <p id="fatalText" class="fatal-text"></p>
-    <p class="hint">请确认项目根目录（或其子目录）是 Git 仓库、项目已信任，并在 设置 › 插件 中允许 Gerrit Push 的 process:git 权限。</p>
-    <button type="button" id="btnFatalRetry" class="btn">重试</button>
+    <p class="hint" data-i18n="make_sure_project_root_subdirectory_git_repository">请确认项目根目录（或其子目录）是 Git 仓库、项目已信任，并在 设置 › 插件 中允许 Gerrit Push 的 process:git 权限。</p>
+    <button type="button" id="btnFatalRetry" class="btn" data-i18n="retry">重试</button>
   </div>
 
   <main id="main" class="hidden">
@@ -45,29 +45,29 @@
       <div class="col-left">
         <section class="card">
           <div class="card-head">
-            <h3>推送目标</h3>
+            <h3 data-i18n="push_target">推送目标</h3>
             <span class="branch-pill" id="branchPill"></span>
           </div>
           <div class="grid-2">
             <label class="field">
-              <span class="field-label">仓库</span>
+              <span class="field-label" data-i18n="repository">仓库</span>
               <select id="repoSelect"></select>
               <span id="repoSingle" class="static-value"></span>
             </label>
             <label class="field">
-              <span class="field-label">远端</span>
+              <span class="field-label" data-i18n="remote">远端</span>
               <select id="remoteSelect"></select>
             </label>
           </div>
           <label class="field">
-            <span class="field-label">目标分支 <span class="sub">推送到 <code>refs/for/&lt;目标分支&gt;</code></span></span>
-            <input id="targetInput" list="targetList" type="text" placeholder="默认当前分支" spellcheck="false" autocomplete="off" autofocus>
+            <span class="field-label"><span data-i18n="target_branch">目标分支</span> <span class="sub"><span data-i18n="push">推送到</span> <code>refs/for/&lt;<span data-i18n="target_branch">目标分支</span>&gt;</code></span></span>
+            <input id="targetInput" list="targetList" type="text" placeholder="默认当前分支" data-i18n-placeholder="defaults_current_branch" spellcheck="false" autocomplete="off" autofocus>
             <datalist id="targetList"></datalist>
           </label>
           <div class="ref-preview">
             <div class="ref-head">
-              <span class="field-label">推送引用</span>
-              <button type="button" class="link-btn" id="btnCopyRef">复制</button>
+              <span class="field-label" data-i18n="push_ref">推送引用</span>
+              <button type="button" class="link-btn" id="btnCopyRef" data-i18n="copy">复制</button>
             </div>
             <code id="refPreview" class="ref-code">—</code>
             <div id="refError" class="inline-error hidden"></div>
@@ -76,7 +76,7 @@
 
         <section class="card grow hidden" id="pendingCard">
           <div class="card-head">
-            <h3>待提交的改动</h3>
+            <h3 data-i18n="changes_commit">待提交的改动</h3>
             <span class="counter" id="pendingSummary"></span>
           </div>
           <div id="pendingNotice"></div>
@@ -86,7 +86,7 @@
 
         <section class="card grow" id="commitsCard">
           <div class="card-head">
-            <h3 id="commitsTitle">提交</h3>
+            <h3 id="commitsTitle" data-i18n="commits">提交</h3>
             <span class="counter" id="commitSummary"></span>
           </div>
           <div id="commitsNotice"></div>
@@ -96,43 +96,43 @@
 
       <div class="col-right">
         <section class="card">
-          <div class="card-head"><h3>评审设置</h3></div>
+          <div class="card-head"><h3 data-i18n="review_settings">评审设置</h3></div>
           <label class="field">
-            <span class="field-label">审核人 <span class="sub">reviewers · <code>r=</code></span><span class="req-mark hidden" id="reqReviewers" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
+            <span class="field-label"><span data-i18n="reviewers">审核人</span> <span class="sub">reviewers · <code>r=</code></span><span class="req-mark hidden" id="reqReviewers" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整" data-i18n-title="required_pushing_blocked_while_empty_adjust_settings" data-i18n="required">必填</span></span>
             <textarea id="reviewers" rows="2" placeholder="alice@example.com, bob" spellcheck="false"></textarea>
-            <div class="field-error hidden" id="reviewersError">必填项：推送前请填写审核人</div>
+            <div class="field-error hidden" id="reviewersError" data-i18n="required_enter_reviewers_before_pushing">必填项：推送前请填写审核人</div>
             <div class="chips" id="reviewerChips"></div>
           </label>
           <label class="field">
-            <span class="field-label">抄送人 <span class="sub">CC · <code>cc=</code></span><span class="req-mark hidden" id="reqCc" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
+            <span class="field-label"><span data-i18n="cc">抄送人</span> <span class="sub">CC · <code>cc=</code></span><span class="req-mark hidden" id="reqCc" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整" data-i18n-title="required_pushing_blocked_while_empty_adjust_settings" data-i18n="required">必填</span></span>
             <textarea id="cc" rows="2" placeholder="carol@example.com" spellcheck="false"></textarea>
-            <div class="field-error hidden" id="ccError">必填项：推送前请填写抄送人</div>
+            <div class="field-error hidden" id="ccError" data-i18n="required_enter_cc_before_pushing">必填项：推送前请填写抄送人</div>
             <div class="chips" id="ccChips"></div>
           </label>
           <label class="field">
-            <span class="field-label">Topic <span class="sub" id="topicSub">可选</span><span class="req-mark hidden" id="reqTopic" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
-            <input id="topic" type="text" placeholder="例如 driver/i42" spellcheck="false" autocomplete="off">
-            <div class="field-error hidden" id="topicError">必填项：推送前请填写 Topic</div>
+            <span class="field-label">Topic <span class="sub" id="topicSub" data-i18n="optional">可选</span><span class="req-mark hidden" id="reqTopic" title="必填项：空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整" data-i18n-title="required_pushing_blocked_while_empty_adjust_settings" data-i18n="required">必填</span></span>
+            <input id="topic" type="text" placeholder="例如 driver/i42" data-i18n-placeholder="e_g_driver_i42" spellcheck="false" autocomplete="off">
+            <div class="field-error hidden" id="topicError" data-i18n="required_enter_topic_before_pushing">必填项：推送前请填写 Topic</div>
           </label>
           <label class="field">
-            <span class="field-label">Hashtags <span class="sub" id="hashtagsSub">可选，逗号分隔</span><span class="req-mark hidden" id="reqHashtags" title="必填项：至少一个标签，空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整">必填</span></span>
-            <input id="hashtags" type="text" placeholder="例如 stable-fix" spellcheck="false" autocomplete="off">
-            <div class="field-error hidden" id="hashtagsError">必填项：推送前请至少填写一个 Hashtag</div>
+            <span class="field-label">Hashtags <span class="sub" id="hashtagsSub" data-i18n="optional_comma_separated">可选，逗号分隔</span><span class="req-mark hidden" id="reqHashtags" title="必填项：至少一个标签，空着时禁止推送；在 设置 › 插件 › Gerrit Push › 评审必填项 中调整" data-i18n-title="required_least_one_hashtag_pushing_blocked_while" data-i18n="required">必填</span></span>
+            <input id="hashtags" type="text" placeholder="例如 stable-fix" data-i18n-placeholder="e_g_stable_fix" spellcheck="false" autocomplete="off">
+            <div class="field-error hidden" id="hashtagsError" data-i18n="required_enter_least_one_hashtag_before_pushing">必填项：推送前请至少填写一个 Hashtag</div>
           </label>
           <label class="field">
-            <span class="field-label">推送状态</span>
+            <span class="field-label" data-i18n="push_status">推送状态</span>
             <select id="wip">
-              <option value="default">不指定（沿用默认）</option>
-              <option value="wip">WIP（%wip，草稿）</option>
-              <option value="ready">Ready（%ready，就绪）</option>
+              <option value="default" data-i18n="unspecified_use_default">不指定（沿用默认）</option>
+              <option value="wip" data-i18n="wip_wip_draft">WIP（%wip，草稿）</option>
+              <option value="ready" data-i18n="ready_ready_ready">Ready（%ready，就绪）</option>
             </select>
           </label>
-          <div class="hint small">审核人/抄送人可用逗号、分号或空格分隔；支持邮箱或 Gerrit 用户名。填写内容会记住，下次打开自动带出。</div>
+          <div class="hint small" data-i18n="separate_reviewers_cc_commas_semicolons_spaces_emails">审核人/抄送人可用逗号、分号或空格分隔；支持邮箱或 Gerrit 用户名。填写内容会记住，下次打开自动带出。</div>
         </section>
         <section class="card">
           <div class="card-head">
-            <h3>命令预览</h3>
-            <button type="button" class="link-btn" id="btnCopyCmd">复制</button>
+            <h3 data-i18n="command_preview">命令预览</h3>
+            <button type="button" class="link-btn" id="btnCopyCmd" data-i18n="copy">复制</button>
           </div>
           <code id="commandPreview" class="command-code">—</code>
         </section>
@@ -148,15 +148,15 @@
         </div>
       </div>
       <div class="result-block">
-        <div class="result-block-head"><span id="resultCmdLabel">推送命令</span><button class="link-btn" id="btnCopyResultCmd" type="button">复制</button></div>
+        <div class="result-block-head"><span id="resultCmdLabel" data-i18n="push_command">推送命令</span><button class="link-btn" id="btnCopyResultCmd" type="button" data-i18n="copy">复制</button></div>
         <code id="resultCommand" class="command-code"></code>
       </div>
       <div class="result-block hidden" id="resultLinksBlock">
-        <div class="result-block-head"><span>Change 链接</span></div>
+        <div class="result-block-head"><span data-i18n="change_links">Change 链接</span></div>
         <div id="resultLinks" class="links"></div>
       </div>
       <div class="result-block">
-        <div class="result-block-head"><span id="resultOutputLabel">Git 输出</span><button class="link-btn" id="btnCopyOutput" type="button">复制输出</button></div>
+        <div class="result-block-head"><span id="resultOutputLabel" data-i18n="git_output">Git 输出</span><button class="link-btn" id="btnCopyOutput" type="button" data-i18n="copy_output">复制输出</button></div>
         <pre id="resultOutput" class="output"></pre>
       </div>
     </div>
@@ -165,13 +165,16 @@
   <footer class="footer">
     <div class="footer-left"><span id="statusText" class="status"></span></div>
     <div class="footer-right">
-      <button type="button" class="btn hidden" id="btnBack">返回修改</button>
-      <button type="button" class="btn" id="btnClose">取消</button>
-      <button type="button" class="btn primary" id="btnPush" disabled>推送到 Gerrit</button>
+      <button type="button" class="btn hidden" id="btnBack" data-i18n="back_edit">返回修改</button>
+      <button type="button" class="btn" id="btnClose" data-i18n="cancel">取消</button>
+      <button type="button" class="btn primary" id="btnPush" disabled data-i18n="push_gerrit">推送到 Gerrit</button>
     </div>
   </footer>
 </div>
 <div id="toast" class="toast" role="status"></div>
+<script src="i18n-zh.js"></script>
+<script src="i18n-en.js"></script>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -213,10 +213,10 @@ fn ssh_run(target: &SshTarget, gerrit_args: &[String]) -> Result<String, String>
         Ok(out) => {
             let detail = crate::git::first_line(&out.stderr)
                 .or_else(|| crate::git::first_line(&out.stdout))
-                .unwrap_or_else(|| "未知原因".into());
-            Err(format!("Gerrit SSH 命令失败：{detail}"))
+                .unwrap_or_else(|| t!("unknown_reason"));
+            Err(t!("gerrit_ssh_command_failed", detail = detail))
         }
-        Err(e) => Err(format!("无法执行 ssh（需要 process:ssh 权限与本机 ssh 客户端）：{e}")),
+        Err(e) => Err(t!("cannot_run_ssh_requires_process_ssh_permission_local", e = e)),
     }
 }
 
@@ -231,12 +231,12 @@ pub fn query_changes(
         return Ok(Vec::new());
     }
     let target = parse_ssh_target(remote_url)
-        .ok_or_else(|| "远端不是 SSH 地址，无法查询 Gerrit 服务端状态".to_string())?;
+        .ok_or_else(|| t!("remote_not_ssh_address_gerrit_server_status_cannot"))?;
     let project = project_of_remote(remote_url);
     let mut out = Vec::new();
     for chunk in ids.chunks(25) {
-        if !progress("正在查询 Gerrit Change 状态…") {
-            return Err("已取消".into());
+        if !progress(&t!("querying_gerrit_change_status")) {
+            return Err(t!("cancelled_2"));
         }
         let q = query_string(project.as_deref(), chunk);
         let argv: Vec<String> = vec![
@@ -253,7 +253,7 @@ pub fn query_changes(
 /// Restores an abandoned change (`gerrit review --restore <n>,<ps>`).
 pub fn restore_change(remote_url: &str, number: u64, patch_set: u32) -> Result<(), String> {
     let target = parse_ssh_target(remote_url)
-        .ok_or_else(|| "远端不是 SSH 地址，无法恢复 Change".to_string())?;
+        .ok_or_else(|| t!("remote_not_ssh_address_change_cannot_be_restored"))?;
     let ps = if patch_set == 0 { 1 } else { patch_set };
     let argv: Vec<String> = vec!["review".into(), "--restore".into(), format!("{number},{ps}")];
     ssh_run(&target, &argv).map(|_| ())

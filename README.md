@@ -15,9 +15,10 @@
 - **评审必填项校验**：设置 › 插件 › Gerrit Push 的「评审必填项」勾选列表把勾中字段设为必填；缺项时推送按钮禁用、页脚列出缺项，推送 / 提交并推送 / Amend 并更新补丁集在执行 git 前再校验一次；勾选变化即时同步到已打开窗口。
 - **自动组装 ref**：目标分支默认跟随当前分支，自动附带 `%r=…,cc=…,topic=…,hashtag=…,wip|ready`；实时预览 ref 与完整 `git push` 命令，可一键复制。
 - **Change-Id 检查**：逐条标注缺失并给出钩子安装命令；缺的是 HEAD 时可一键「Amend HEAD 补 Change-Id」（HEAD 播种临时索引，暂存区改动不受影响）。
-- **推送反馈与通知**：展示 Git 原始输出、提取 Change 链接、常见失败给中文原因；被拦截未执行 git 时结果页标明「未执行」；成功后 IDE 通知可一键打开 / 复制 Change 链接。
+- **推送反馈与通知**：展示 Git 原始输出、提取 Change 链接、常见失败给出可读原因（中 / 英文）；被拦截未执行 git 时结果页标明「未执行」；成功后 IDE 通知可一键打开 / 复制 Change 链接。
 - **状态栏常驻入口**：`Gerrit ⇡ N` 显示当前分支领先远端的提交数，点击打开推送窗口，多项目窗口互不串用；GitHub / GitLab 等已知非 Gerrit 远端显示 `Gerrit ⚠` 并禁推。
 - **记住偏好**：仓库、远端、审核人、抄送人、Topic、Hashtags、推送状态本机保存（目标分支每次按当前分支带出）。
+- **中 / 英文界面**：设置 › 插件 › Gerrit Push › **界面语言** 可选「自动（跟随 OpenIDEA）/ 中文 / English」，默认自动：中文（`zh*`）显示中文，其余显示英文；推送窗口、通知、状态栏提示均按该设置显示（切换后已打开窗口会重新载入），插件清单 / 设置页 / 权限说明由 IDE 按 OpenIDEA 界面语言显示中英文。
 
 ## 环境要求
 
@@ -43,6 +44,10 @@ git push origin HEAD:refs/for/feature-6.7%r=alice@example.com,r=bob,cc=carol@exa
 ```
 
 Topic / Hashtags 的不安全字符按 UTF-8 做 `%XX` 转义；目标分支可带 `refs/heads/` / `refs/for/` 前缀（自动去掉）。
+
+### 界面语言
+
+设置 › 插件 › Gerrit Push ›「界面语言」：**自动**（默认，跟随 OpenIDEA 界面语言：中文环境显示中文，其余显示英文）、**中文**、**English**。推送窗口、通知与状态栏提示按该设置显示；切换设置后已打开的推送窗口会自动重新载入。插件清单与设置页文字由 IDE 按 OpenIDEA 界面语言从包内 `locales/zh.json` / `locales/zh-CN.json` 选用，不随此设置变化。
 
 ### 评审必填项
 
@@ -86,6 +91,7 @@ pwsh scripts/release.ps1         # 构建 wasm + 打包 .oiplugin
 - 装有 `openidea-plugin` CLI 时可用 `openidea-plugin build / link / check`（check 按 IDE 安装同款校验清单）。
 - SDK vendored 于 `vendor/openidea-plugin`（`l0ng-ai/openidea` 标签 `v0.1.62`），离线可构建；升级时替换并同步 `engines.openidea`。
 - 页面与插件经 `window.openidea.postMessage` / `host::post_view_message` 以带 `op` 的 JSON 消息通信，协议见 `src/lib.rs` 的 `handle_message`。
+- 双语实现：`i18n/zh.json`、`i18n/en.json` 为后端文案目录（键 → 模板，编译时内嵌 WASM，代码用 `t!("key", 参数 = 值)` 调用）；`web/i18n-zh.js`、`web/i18n-en.js` 为推送窗口词典（键名与占位符风格同后端，两套词典独立维护，`web/i18n.js` 是引擎，按 state / settings-changed 的 `lang` 切换）；语言设置存于 `settings.schema.json` 的 `language`（`auto`/`zh`/`en`），`src/i18n.rs` 的 `current()` 每次读取它（`auto` 时再按 `host::locale()` 判断）；`locales/zh.json`、`locales/zh-CN.json` 把 `plugin.toml` 与 `settings.schema.json` 的英文原文映射为中文（由 IDE 按界面语言选用，随包发布）。
 
 ## 故障排查
 

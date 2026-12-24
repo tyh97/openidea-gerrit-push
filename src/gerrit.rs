@@ -39,19 +39,19 @@ pub struct RequiredFields {
 /// Labels of the required review fields this form leaves empty. "Filled" uses
 /// the same token semantics as `build_ref`: a people list needs one token,
 /// Topic one non-blank value, Hashtags one tag after stripping leading `#`.
-pub fn missing_required(form: &PushForm, required: &RequiredFields) -> Vec<&'static str> {
+pub fn missing_required(form: &PushForm, required: &RequiredFields) -> Vec<String> {
     let mut missing = Vec::new();
     if required.reviewers && split_list(&form.reviewers).is_empty() {
-        missing.push("审核人");
+        missing.push(t!("reviewers_2"));
     }
     if required.cc && split_list(&form.cc).is_empty() {
-        missing.push("抄送人");
+        missing.push(t!("cc_2"));
     }
     if required.topic && form.topic.trim().is_empty() {
-        missing.push("Topic");
+        missing.push("Topic".to_string());
     }
     if required.hashtags && !split_list(&form.hashtags).iter().any(|h| !h.trim_start_matches('#').is_empty()) {
-        missing.push("Hashtags");
+        missing.push("Hashtags".to_string());
     }
     missing
 }
@@ -77,31 +77,31 @@ fn clip(s: &str, max: usize) -> String {
 pub fn normalize_target(input: &str) -> Result<String, String> {
     let mut t = input.trim();
     if t.is_empty() {
-        return Err("请填写目标分支（例如 master）".into());
+        return Err(t!("fill_target_branch_example_master"));
     }
     if let Some(rest) = t.strip_prefix("refs/for/") {
         t = rest;
     } else if let Some(rest) = t.strip_prefix("refs/heads/") {
         t = rest;
     } else if t.starts_with("refs/") {
-        return Err("目标分支只需填写分支名（例如 master），不要带 refs/ 前缀".into());
+        return Err(t!("enter_only_branch_name_example_master_without_refs"));
     }
     let t = t.trim_matches('/');
     if t.is_empty() {
-        return Err("目标分支不能为空".into());
+        return Err(t!("target_branch_cannot_be_empty"));
     }
     if t.len() > 255 {
-        return Err("目标分支名称过长".into());
+        return Err(t!("target_branch_name_too_long"));
     }
     if t == "@" || t.starts_with('.') || t.ends_with('.') || t.ends_with(".lock") || t.contains("..") || t.contains("//") || t.contains("@{") {
-        return Err(format!("目标分支 `{t}` 不是有效的 Git 分支名"));
+        return Err(t!("target_branch_not_valid_git_branch_name", t = t));
     }
     for c in t.chars() {
         if c.is_control()
             || c.is_whitespace()
             || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '%' | ',' | '"' | '<' | '>' | '|')
         {
-            return Err(format!("目标分支包含不允许的字符 `{}`", c.escape_default()));
+            return Err(t!("target_branch_contains_disallowed_character", p0 = c.escape_default()));
         }
     }
     Ok(t.to_string())
@@ -126,18 +126,18 @@ pub fn parse_people(input: &str) -> Result<Vec<String>, String> {
     let mut seen: Vec<String> = Vec::new();
     for token in split_list(input) {
         if token.chars().count() > 254 {
-            return Err(format!("`{}` 过长", clip(&token, 40)));
+            return Err(t!("too_long", p0 = clip(&token, 40)));
         }
         let valid_chars = token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@'));
         let valid = valid_chars && !token.starts_with('.') && !token.ends_with('.');
         if !valid {
-            return Err(format!("`{}` 不是有效的邮箱或 Gerrit 用户名", clip(&token, 40)));
+            return Err(t!("not_valid_email_address_gerrit_username", p0 = clip(&token, 40)));
         }
         if let Some((local, domain)) = token.split_once('@') {
             if local.is_empty() || domain.is_empty() || domain.contains('@') {
-                return Err(format!("`{}` 不是有效的邮箱地址", clip(&token, 40)));
+                return Err(t!("not_valid_email_address", p0 = clip(&token, 40)));
             }
         }
         let key = token.to_ascii_lowercase();
@@ -168,18 +168,18 @@ pub fn parse_tip(tip: Option<&str>) -> Result<Option<String>, String> {
     match tip.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(s) if s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()) => Ok(Some(s.to_ascii_lowercase())),
-        Some(_) => Err("所选提交标识无效".into()),
+        Some(_) => Err(t!("invalid_selected_commit_id")),
     }
 }
 
 /// Builds `refs/for/<target>` plus `%r=…,cc=…,topic=…` push options.
 pub fn build_ref(form: &PushForm) -> Result<BuiltRef, String> {
     let branch = normalize_target(&form.target)?;
-    let reviewers = parse_people(&form.reviewers).map_err(|e| format!("审核人：{e}"))?;
-    let cc = parse_people(&form.cc).map_err(|e| format!("抄送人：{e}"))?;
+    let reviewers = parse_people(&form.reviewers).map_err(|e| t!("reviewers", e = e))?;
+    let cc = parse_people(&form.cc).map_err(|e| t!("cc", e = e))?;
     let topic = form.topic.trim();
     if topic.chars().count() > 256 {
-        return Err("Topic 过长（最多 256 个字符）".into());
+        return Err(t!("topic_too_long_most_256_characters"));
     }
     let mut parts: Vec<String> = Vec::new();
     for r in &reviewers {
@@ -198,7 +198,7 @@ pub fn build_ref(form: &PushForm) -> Result<BuiltRef, String> {
             continue;
         }
         if h.chars().count() > 128 {
-            return Err(format!("Hashtag `{}` 过长", clip(h, 30)));
+            return Err(t!("hashtag_too_long", p0 = clip(h, 30)));
         }
         let encoded = encode_ref_value(h);
         if !seen_hashtags.contains(&encoded) {
@@ -210,7 +210,7 @@ pub fn build_ref(form: &PushForm) -> Result<BuiltRef, String> {
         "" | "default" => {}
         "wip" => parts.push("wip".into()),
         "ready" => parts.push("ready".into()),
-        other => return Err(format!("未知的推送状态 `{other}`")),
+        other => return Err(t!("unknown_push_status", other = other)),
     }
     let destination = if parts.is_empty() {
         format!("refs/for/{branch}")
@@ -313,9 +313,7 @@ pub fn not_gerrit_reason(name: &str, url: &str) -> Option<String> {
         return None;
     }
     let (host, _, _) = split_remote_url(url.trim());
-    Some(format!(
-        "远端 `{name}`（{host}）是 GitHub/GitLab 等已知非 Gerrit 服务，不支持推送到 refs/for/…。请改用 IDE 原生推送，或在窗口中选择 Gerrit 远端。"
-    ))
+    Some(t!("remote_known_non_gerrit_service_such_github_gitlab", name = name, host = host))
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ pub fn toplevel(path: &str) -> Option<String> {
 pub fn current_branch(repo: &str) -> Result<String, Error> {
     let out = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     if out.status != Some(0) {
-        return Err(Error::Failed("无法读取当前分支".into()));
+        return Err(Error::Failed(t!("cannot_read_current_branch")));
     }
     Ok(stdout_trimmed(&out))
 }
@@ -89,13 +89,15 @@ pub fn head_commit(repo: &str) -> Result<String, Error> {
             return Ok(s);
         }
     }
-    Err(Error::Failed("当前分支还没有任何提交".into()))
+    Err(Error::Failed(t!("current_branch_has_no_commits_yet")))
 }
 
 pub fn remotes(repo: &str) -> Result<Vec<RemoteInfo>, Error> {
     let out = git(repo, &["remote", "-v"])?;
     if out.status != Some(0) {
-        return Err(Error::Failed(first_line(&out.stderr).unwrap_or_else(|| "git remote -v 失败".into())));
+        return Err(Error::Failed(
+            first_line(&out.stderr).unwrap_or_else(|| t!("git_remote_v_failed")),
+        ));
     }
     Ok(parse_remotes(&out.stdout))
 }
@@ -246,8 +248,8 @@ pub fn log_commits(repo: &str, base: Option<&str>, limit: u32) -> Result<Vec<Com
     };
     if out.status != Some(0) {
         return Err(Error::Failed(format!(
-            "git log 失败：{}",
-            first_line(&out.stderr).unwrap_or_default()
+            "{}",
+            t!("git_log_failed", p0 = first_line(&out.stderr).unwrap_or_default())
         )));
     }
     Ok(parse_commits(&out.stdout))
@@ -340,12 +342,12 @@ pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) 
     let fail = |message: String| AmendResult { message, ..Default::default() };
     let head = match head_commit(repo) {
         Ok(h) => h,
-        Err(_) => return fail("仓库还没有任何提交，无法 amend。".into()),
+        Err(_) => return fail(t!("repository_has_no_commits_yet_cannot_amend")),
     };
     let old_short: String = head.chars().take(7).collect();
     let branch = current_branch(repo).unwrap_or_default();
     if branch.is_empty() || branch == "HEAD" {
-        return fail("当前处于分离头指针（detached HEAD）状态，请先切换到分支再补齐 Change-Id。".into());
+        return fail(t!("head_detached_switch_branch_before_adding_change_id"));
     }
     // Informational only: the private index below keeps staged changes out of
     // the amended commit, so a dirty staging area is no longer a refusal.
@@ -357,34 +359,34 @@ pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) 
     let status_out = git_with(repo, &args(&["status"]), Some(("LC_ALL", "C")), None);
     let status_text = match status_out {
         Ok(out) if out.status == Some(0) => out.stdout,
-        _ => return fail("无法读取仓库状态（git status），已拒绝 amend。".into()),
+        _ => return fail(t!("cannot_read_repository_status_git_status_amend_was")),
     };
     if status_text.contains("rebase in progress") {
-        return fail("仓库正处于 rebase 过程中，请先完成（git rebase --continue）或中止（git rebase --abort）后再补齐 Change-Id。".into());
+        return fail(t!("rebase_progress_finish_it_git_rebase_continue_abort_3"));
     }
     if status_text.contains("You are currently cherry-picking") {
-        return fail("仓库正处于 cherry-pick 过程中，请先完成或中止后再补齐 Change-Id。".into());
+        return fail(t!("cherry_pick_progress_finish_abort_it_before_adding"));
     }
     if status_text.contains("You are currently reverting") {
-        return fail("仓库正处于 revert 过程中，请先完成或中止后再补齐 Change-Id。".into());
+        return fail(t!("revert_progress_finish_abort_it_before_adding_change"));
     }
     if let Ok(out) = git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
         if out.status == Some(0) {
-            return fail("仓库正处于 merge 过程中，请先完成或中止后再补齐 Change-Id。".into());
+            return fail(t!("merge_progress_finish_abort_it_before_adding_change"));
         }
     }
     if !commit_msg_hook_installed(repo) {
-        return fail("未检测到 commit-msg 钩子：请先按提示安装 Gerrit 的 commit-msg 钩子，再补齐 Change-Id。".into());
+        return fail(t!("no_commit_msg_hook_was_found_install_gerrit"));
     }
     if has_change_id(&head_message(repo).unwrap_or_default()) {
-        return fail("HEAD 已带 Change-Id，无需 amend。".into());
+        return fail(t!("head_already_has_change_id_no_amend_needed"));
     }
-    if !progress("正在准备临时索引…") {
-        return fail("已取消。".into());
+    if !progress(&t!("preparing_temporary_index")) {
+        return fail(t!("cancelled"));
     }
     let git_dir = match git(repo, &["rev-parse", "--absolute-git-dir"]) {
         Ok(out) if out.status == Some(0) => stdout_trimmed(&out),
-        _ => return fail("无法读取仓库的 Git 目录。".into()),
+        _ => return fail(t!("cannot_read_repository_s_git_directory")),
     };
     let index_path = temp_index_path(repo, &git_dir);
     let env = ("GIT_INDEX_FILE", index_path.as_str());
@@ -392,15 +394,17 @@ pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) 
     // only the message (hook adds Change-Id), never the staged content.
     match git_with(repo, &args(&["read-tree", "HEAD"]), Some(env), None) {
         Ok(out) if out.status == Some(0) => {}
-        Ok(out) => return fail(format!("播种临时索引失败：{}", first_line(&out.stderr).unwrap_or_default())),
-        Err(e) => return fail(format!("播种临时索引失败：{e}")),
+        Ok(out) => {
+            return fail(t!("failed_seed_temporary_index_2", p0 = first_line(&out.stderr).unwrap_or_default()));
+        }
+        Err(e) => return fail(t!("failed_seed_temporary_index", e = e)),
     }
-    if !progress("正在 amend HEAD…") {
-        return fail("已取消。".into());
+    if !progress(&t!("amending_head")) {
+        return fail(t!("cancelled"));
     }
     let out = match git_with(repo, &args(&["commit", "--amend", "--no-edit"]), Some(env), None) {
         Ok(out) => out,
-        Err(e) => return fail(format!("执行 git commit --amend 失败：{e}")),
+        Err(e) => return fail(t!("failed_run_git_commit_amend", e = e)),
     };
     let mut output = out.stdout.trim().to_string();
     let stderr = out.stderr.trim();
@@ -409,10 +413,10 @@ pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) 
         output.push_str(stderr);
     }
     if out.status != Some(0) {
-        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| "未知原因".into());
+        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| t!("unknown_reason"));
         return AmendResult {
             ok: false,
-            message: format!("amend 失败（Git 或钩子拒绝），HEAD 未变：{reason}"),
+            message: t!("amend_failed_rejected_git_hook_head_unchanged", reason = reason),
             output,
             old_hash: head,
             new_hash: None,
@@ -424,7 +428,7 @@ pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) 
     if !has_change_id(&new_message) {
         return AmendResult {
             ok: false,
-            message: format!("已 amend（{old_short} → {new_short}），但提交信息仍没有 Change-Id：请确认 commit-msg 钩子是 Gerrit 官方版本，且未设置 gerrit.createChangeId=false。"),
+            message: t!("amended_but_commit_message_still_has_no_change", old_short = old_short, new_short = new_short),
             output,
             old_hash: head,
             new_hash: Some(new_head),
@@ -435,9 +439,9 @@ pub fn amend_head_change_id(repo: &str, progress: &mut dyn FnMut(&str) -> bool) 
         .find_map(|l| l.trim_start().strip_prefix("Change-Id:"))
         .map(|v| v.trim().to_string())
         .unwrap_or_default();
-    let mut message = format!("已 amend HEAD（{old_short} → {new_short}），Change-Id 已补齐：{change_id}。直接推送即可更新评审。");
+    let mut message = t!("amended_head_change_id_added_push_directly_update", old_short = old_short, new_short = new_short, change_id = change_id);
     if staged {
-        message.push_str("暂存区改动保持原样，未被并入。");
+        message.push_str(&t!("staged_changes_were_left_they_are_were_not"));
     }
     AmendResult { ok: true, message, output, old_hash: head, new_hash: Some(new_head) }
 }
@@ -551,40 +555,40 @@ pub struct WorktreeAmendOutcome {
 /// tracked diff.
 pub fn amend_with_worktree(repo: &str, selected: Option<&[String]>, progress: &mut dyn FnMut(&str) -> bool) -> Result<WorktreeAmendOutcome, CommitFailure> {
     let fail = |message: String| CommitFailure::message(message);
-    let head = head_commit(repo).map_err(|_| fail("仓库还没有任何提交，无法 amend。".into()))?;
+    let head = head_commit(repo).map_err(|_| fail(t!("repository_has_no_commits_yet_cannot_amend")))?;
     let branch = current_branch(repo).unwrap_or_default();
     if branch.is_empty() || branch == "HEAD" {
-        return Err(fail("当前处于分离头指针（detached HEAD）状态，请先切换到分支再 Amend 更新补丁集。".into()));
+        return Err(fail(t!("head_detached_switch_branch_before_amending_updating_patch")));
     }
     // Live operation state, not leftover refs (same guard as the Change-Id amend).
     let status_out = git_with(repo, &args(&["status"]), Some(("LC_ALL", "C")), None);
     let status_text = match status_out {
         Ok(out) if out.status == Some(0) => out.stdout,
-        _ => return Err(fail("无法读取仓库状态（git status），已拒绝 amend。".into())),
+        _ => return Err(fail(t!("cannot_read_repository_status_git_status_amend_was"))),
     };
     if status_text.contains("rebase in progress") {
-        return Err(fail("仓库正处于 rebase 过程中，请先完成（git rebase --continue）或中止（git rebase --abort）后再 Amend 更新补丁集。".into()));
+        return Err(fail(t!("rebase_progress_finish_it_git_rebase_continue_abort_2")));
     }
     if status_text.contains("You are currently cherry-picking") {
-        return Err(fail("仓库正处于 cherry-pick 过程中，请先完成或中止后再 Amend 更新补丁集。".into()));
+        return Err(fail(t!("cherry_pick_progress_finish_abort_it_before_amending")));
     }
     if status_text.contains("You are currently reverting") {
-        return Err(fail("仓库正处于 revert 过程中，请先完成或中止后再 Amend 更新补丁集。".into()));
+        return Err(fail(t!("revert_progress_finish_abort_it_before_amending_updating")));
     }
     if let Ok(out) = git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
         if out.status == Some(0) {
-            return Err(fail("仓库正处于 merge 过程中，请先完成或中止后再 Amend 更新补丁集。".into()));
+            return Err(fail(t!("merge_progress_finish_abort_it_before_amending_updating")));
         }
     }
     let old_message = head_message(repo).unwrap_or_default();
     let Some(old_change_id) = change_id_of(&old_message) else {
-        return Err(fail("HEAD 没有 Change-Id：请先用「Amend HEAD 补 Change-Id」补齐，再更新补丁集。".into()));
+        return Err(fail(t!("head_has_no_change_id_use_amend_head")));
     };
     // Live truth, not the dialog's earlier snapshot: the worktree may have
     // changed since the confirmation list was rendered.
     let changes = tracked_changes(repo);
     if changes.is_empty() {
-        return Err(fail("工作区没有已跟踪文件的改动可并入 HEAD；未跟踪的新文件不会并入，需要时请用「提交并推送 Gerrit…」。".into()));
+        return Err(fail(t!("worktree_has_no_tracked_changes_fold_head_untracked")));
     }
     // The panel may fold in only a checked subset. Every checked path must
     // still be a live tracked change, or the user's agreement is stale.
@@ -593,41 +597,41 @@ pub fn amend_with_worktree(repo: &str, selected: Option<&[String]>, progress: &m
         Some(picked) => {
             for path in picked {
                 if !changes.iter().any(|c| &c.path == path) {
-                    return Err(fail(format!("勾选的文件已不在工作区改动中：{path}，请刷新后重新勾选。")));
+                    return Err(fail(t!("checked_file_no_longer_among_worktree_changes_refresh", path = path)));
                 }
             }
             let subset: Vec<TrackedChange> = changes.into_iter().filter(|c| picked.iter().any(|p| p == &c.path)).collect();
             if subset.is_empty() {
-                return Err(fail("没有勾选任何要并入 HEAD 的文件。".into()));
+                return Err(fail(t!("no_files_were_checked_fold_head")));
             }
             subset
         }
     };
     let file_count = changes.len();
-    if !progress("正在准备临时索引…") {
-        return Err(fail("已取消：没有产生提交。".into()));
+    if !progress(&t!("preparing_temporary_index")) {
+        return Err(fail(t!("cancelled_no_commit_was_created")));
     }
     let git_dir = match git(repo, &["rev-parse", "--absolute-git-dir"]) {
         Ok(out) if out.status == Some(0) => stdout_trimmed(&out),
-        _ => return Err(fail("无法读取仓库的 Git 目录。".into())),
+        _ => return Err(fail(t!("cannot_read_repository_s_git_directory"))),
     };
     let index_path = temp_index_path(repo, &git_dir);
     let env = ("GIT_INDEX_FILE", index_path.as_str());
     match git_with(repo, &args(&["read-tree", "HEAD"]), Some(env), None) {
         Ok(out) if out.status == Some(0) => {}
-        Ok(out) => return Err(fail(format!("播种临时索引失败：{}", first_line(&out.stderr).unwrap_or_default()))),
-        Err(e) => return Err(fail(format!("播种临时索引失败：{e}"))),
+        Ok(out) => return Err(fail(t!("failed_seed_temporary_index_2", p0 = first_line(&out.stderr).unwrap_or_default()))),
+        Err(e) => return Err(fail(t!("failed_seed_temporary_index", e = e))),
     }
     let mut paths: Vec<String> = Vec::new();
     for change in &changes {
         if !safe_rel(&change.path) {
-            return Err(fail(format!("改动路径不安全，已拒绝 amend：{}", change.path)));
+            return Err(fail(t!("unsafe_change_path_amend_was_refused_2", p0 = change.path)));
         }
         paths.push(change.path.clone());
         if let Some(old) = &change.old_path {
             if old != &change.path {
                 if !safe_rel(old) {
-                    return Err(fail(format!("改动路径不安全，已拒绝 amend：{old}")));
+                    return Err(fail(t!("unsafe_change_path_amend_was_refused", old = old)));
                 }
                 paths.push(old.clone());
             }
@@ -636,22 +640,22 @@ pub fn amend_with_worktree(repo: &str, selected: Option<&[String]>, progress: &m
     // Chunked staging keeps the command line short and the host budget alive.
     let total = paths.len();
     for (i, chunk) in paths.chunks(80).enumerate() {
-        if !progress(&format!("正在并入工作区改动（{}/{} 个路径）…", i * 80, total)) {
-            return Err(fail("已取消：没有产生提交。".into()));
+        if !progress(&t!("folding_worktree_changes_paths", p0 = i * 80, p1 = total)) {
+            return Err(fail(t!("cancelled_no_commit_was_created")));
         }
         stage_paths(repo, chunk, env)?;
     }
-    if !progress(&format!("正在 amend HEAD（并入 {file_count} 个文件）…")) {
-        return Err(fail("已取消：没有产生提交。".into()));
+    if !progress(&t!("amending_head_file_s_folded", p0 = file_count)) {
+        return Err(fail(t!("cancelled_no_commit_was_created")));
     }
     let out = git_with(repo, &args(&["commit", "--amend", "--no-edit"]), Some(env), None)
-        .map_err(|e| fail(format!("执行 git commit --amend 失败：{e}")))?;
+        .map_err(|e| fail(t!("failed_run_git_commit_amend", e = e)))?;
     let output = crate::compose_output(&out.stdout, &out.stderr);
     if out.status != Some(0) {
-        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| "未知原因".into());
-        return Err(CommitFailure { error: format!("amend 失败（Git 或钩子拒绝），HEAD 未变：{reason}"), output });
+        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| t!("unknown_reason"));
+        return Err(CommitFailure { error: t!("amend_failed_rejected_git_hook_head_unchanged", reason = reason), output });
     }
-    let new_head = head_commit(repo).map_err(|e| fail(format!("读取新提交失败：{e}")))?;
+    let new_head = head_commit(repo).map_err(|e| fail(t!("failed_read_new_commit", e = e)))?;
     let new_message = head_message(repo).unwrap_or_default();
     let preserved = change_id_of(&new_message).as_deref() == Some(old_change_id.as_str());
     // Align the real index for the amended paths so they no longer show as
@@ -665,10 +669,7 @@ pub fn amend_with_worktree(repo: &str, selected: Option<&[String]>, progress: &m
         Err(e) => e.to_string(),
     };
     if !detail.trim().is_empty() {
-        warning = Some(format!(
-            "已 amend，但同步真实索引失败（{}）。这些文件可能仍显示为已暂存，请执行 git reset 修正。",
-            first_line(&detail).unwrap_or_else(|| "git reset 失败".into())
-        ));
+        warning = Some(t!("amended_but_syncing_real_index_failed_these_files", p0 = first_line(&detail).unwrap_or_else(|| t!("git_reset_failed"))));
     }
     Ok(WorktreeAmendOutcome {
         short_hash: new_head.chars().take(7).collect(),
@@ -706,36 +707,36 @@ pub struct RewriteOutcome {
 /// revert, a missing commit-msg hook, and a HEAD without Change-Id.
 pub fn amend_new_change_id(repo: &str, fold: Option<&[String]>, progress: &mut dyn FnMut(&str) -> bool) -> Result<RewriteOutcome, CommitFailure> {
     let fail = |message: String| CommitFailure::message(message);
-    let head = head_commit(repo).map_err(|_| fail("仓库还没有任何提交，无法 amend。".into()))?;
+    let head = head_commit(repo).map_err(|_| fail(t!("repository_has_no_commits_yet_cannot_amend")))?;
     let branch = current_branch(repo).unwrap_or_default();
     if branch.is_empty() || branch == "HEAD" {
-        return Err(fail("当前处于分离头指针（detached HEAD）状态，请先切换到分支再换新 Change-Id。".into()));
+        return Err(fail(t!("head_detached_switch_branch_before_rewriting_change_id")));
     }
     let status_out = git_with(repo, &args(&["status"]), Some(("LC_ALL", "C")), None);
     let status_text = match status_out {
         Ok(out) if out.status == Some(0) => out.stdout,
-        _ => return Err(fail("无法读取仓库状态（git status），已拒绝 amend。".into())),
+        _ => return Err(fail(t!("cannot_read_repository_status_git_status_amend_was"))),
     };
     if status_text.contains("rebase in progress") {
-        return Err(fail("仓库正处于 rebase 过程中，请先完成（git rebase --continue）或中止（git rebase --abort）后再换新 Change-Id。".into()));
+        return Err(fail(t!("rebase_progress_finish_it_git_rebase_continue_abort")));
     }
     if status_text.contains("You are currently cherry-picking") {
-        return Err(fail("仓库正处于 cherry-pick 过程中，请先完成或中止后再换新 Change-Id。".into()));
+        return Err(fail(t!("cherry_pick_progress_finish_abort_it_before_rewriting")));
     }
     if status_text.contains("You are currently reverting") {
-        return Err(fail("仓库正处于 revert 过程中，请先完成或中止后再换新 Change-Id。".into()));
+        return Err(fail(t!("revert_progress_finish_abort_it_before_rewriting_change")));
     }
     if let Ok(out) = git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
         if out.status == Some(0) {
-            return Err(fail("仓库正处于 merge 过程中，请先完成或中止后再换新 Change-Id。".into()));
+            return Err(fail(t!("merge_progress_finish_abort_it_before_rewriting_change")));
         }
     }
     if !commit_msg_hook_installed(repo) {
-        return Err(fail("未检测到 commit-msg 钩子：换新 Change-Id 需要 Gerrit 官方钩子生成新值，请先按提示安装。".into()));
+        return Err(fail(t!("no_commit_msg_hook_was_found_new_change")));
     }
     let old_message = head_message(repo).unwrap_or_default();
     let Some(old_change_id) = change_id_of(&old_message) else {
-        return Err(fail("HEAD 没有 Change-Id，无需换新：请先用「Amend HEAD 补 Change-Id」补齐。".into()));
+        return Err(fail(t!("head_has_no_change_id_so_there_nothing")));
     };
     // Optional fold of checked tracked changes (amend-push recovery). Live
     // truth, not the dialog's earlier snapshot; same rules as amend_with_worktree.
@@ -745,41 +746,41 @@ pub fn amend_new_change_id(repo: &str, fold: Option<&[String]>, progress: &mut d
             let live = tracked_changes(repo);
             for path in picked {
                 if !live.iter().any(|c| &c.path == path) {
-                    return Err(fail(format!("勾选的文件已不在工作区改动中：{path}，请刷新后重新勾选。")));
+                    return Err(fail(t!("checked_file_no_longer_among_worktree_changes_refresh", path = path)));
                 }
             }
             let subset: Vec<TrackedChange> = live.into_iter().filter(|c| picked.iter().any(|p| p == &c.path)).collect();
             if subset.is_empty() {
-                return Err(fail("没有勾选任何要并入 HEAD 的文件。".into()));
+                return Err(fail(t!("no_files_were_checked_fold_head")));
             }
             subset
         }
     };
     let file_count = changes.len();
-    if !progress("正在准备临时索引…") {
-        return Err(fail("已取消：没有产生提交。".into()));
+    if !progress(&t!("preparing_temporary_index")) {
+        return Err(fail(t!("cancelled_no_commit_was_created")));
     }
     let git_dir = match git(repo, &["rev-parse", "--absolute-git-dir"]) {
         Ok(out) if out.status == Some(0) => stdout_trimmed(&out),
-        _ => return Err(fail("无法读取仓库的 Git 目录。".into())),
+        _ => return Err(fail(t!("cannot_read_repository_s_git_directory"))),
     };
     let index_path = temp_index_path(repo, &git_dir);
     let env = ("GIT_INDEX_FILE", index_path.as_str());
     match git_with(repo, &args(&["read-tree", "HEAD"]), Some(env), None) {
         Ok(out) if out.status == Some(0) => {}
-        Ok(out) => return Err(fail(format!("播种临时索引失败：{}", first_line(&out.stderr).unwrap_or_default()))),
-        Err(e) => return Err(fail(format!("播种临时索引失败：{e}"))),
+        Ok(out) => return Err(fail(t!("failed_seed_temporary_index_2", p0 = first_line(&out.stderr).unwrap_or_default()))),
+        Err(e) => return Err(fail(t!("failed_seed_temporary_index", e = e))),
     }
     let mut paths: Vec<String> = Vec::new();
     for change in &changes {
         if !safe_rel(&change.path) {
-            return Err(fail(format!("改动路径不安全，已拒绝 amend：{}", change.path)));
+            return Err(fail(t!("unsafe_change_path_amend_was_refused_2", p0 = change.path)));
         }
         paths.push(change.path.clone());
         if let Some(old) = &change.old_path {
             if old != &change.path {
                 if !safe_rel(old) {
-                    return Err(fail(format!("改动路径不安全，已拒绝 amend：{old}")));
+                    return Err(fail(t!("unsafe_change_path_amend_was_refused", old = old)));
                 }
                 paths.push(old.clone());
             }
@@ -787,23 +788,23 @@ pub fn amend_new_change_id(repo: &str, fold: Option<&[String]>, progress: &mut d
     }
     let total = paths.len();
     for (i, chunk) in paths.chunks(80).enumerate() {
-        if !progress(&format!("正在并入工作区改动（{}/{} 个路径）…", i * 80, total)) {
-            return Err(fail("已取消：没有产生提交。".into()));
+        if !progress(&t!("folding_worktree_changes_paths", p0 = i * 80, p1 = total)) {
+            return Err(fail(t!("cancelled_no_commit_was_created")));
         }
         stage_paths(repo, chunk, env)?;
     }
-    if !progress("正在换新 Change-Id 并 amend HEAD…") {
-        return Err(fail("已取消：没有产生提交。".into()));
+    if !progress(&t!("rewriting_change_id_amending_head")) {
+        return Err(fail(t!("cancelled_no_commit_was_created")));
     }
     let new_message = strip_change_id(&old_message);
     let out = git_with(repo, &args(&["commit", "--amend", "-F", "-"]), Some(env), Some(&new_message))
-        .map_err(|e| fail(format!("执行 git commit --amend 失败：{e}")))?;
+        .map_err(|e| fail(t!("failed_run_git_commit_amend", e = e)))?;
     let output = crate::compose_output(&out.stdout, &out.stderr);
     if out.status != Some(0) {
-        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| "未知原因".into());
-        return Err(CommitFailure { error: format!("amend 失败（Git 或钩子拒绝），HEAD 未变：{reason}"), output });
+        let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| t!("unknown_reason"));
+        return Err(CommitFailure { error: t!("amend_failed_rejected_git_hook_head_unchanged", reason = reason), output });
     }
-    let new_head = head_commit(repo).map_err(|e| fail(format!("读取新提交失败：{e}")))?;
+    let new_head = head_commit(repo).map_err(|e| fail(t!("failed_read_new_commit", e = e)))?;
     let new_change_id = change_id_of(&head_message(repo).unwrap_or_default());
     let mut warning = None;
     if !paths.is_empty() {
@@ -815,10 +816,7 @@ pub fn amend_new_change_id(repo: &str, fold: Option<&[String]>, progress: &mut d
             Err(e) => e.to_string(),
         };
         if !detail.trim().is_empty() {
-            warning = Some(format!(
-                "已 amend，但同步真实索引失败（{}）。这些文件可能仍显示为已暂存，请执行 git reset 修正。",
-                first_line(&detail).unwrap_or_else(|| "git reset 失败".into())
-            ));
+            warning = Some(t!("amended_but_syncing_real_index_failed_these_files", p0 = first_line(&detail).unwrap_or_else(|| t!("git_reset_failed"))));
         }
     }
     Ok(RewriteOutcome {
@@ -993,11 +991,11 @@ fn stage_paths(repo: &str, paths: &[String], env: (&str, &str)) -> Result<(), Co
     let mut argv = args(&["--literal-pathspecs", "add", "-A", "-f", "--"]);
     argv.extend(paths.iter().cloned());
     let out = git_with(repo, &argv, Some(env), None)
-        .map_err(|e| CommitFailure::message(format!("暂存改动失败：{e}")))?;
+        .map_err(|e| CommitFailure::message(t!("failed_stage_changes", e = e)))?;
     if out.status != Some(0) {
         let detail = crate::compose_output(&out.stdout, &out.stderr);
         return Err(CommitFailure {
-            error: format!("暂存改动失败：{}", first_line(&detail).unwrap_or_else(|| "git add 失败".into())),
+            error: t!("failed_stage_changes_2", p0 = first_line(&detail).unwrap_or_else(|| t!("git_add_failed"))),
             output: detail,
         });
     }
@@ -1007,14 +1005,14 @@ fn stage_paths(repo: &str, paths: &[String], env: (&str, &str)) -> Result<(), Co
 fn commit_error_message(output: &str) -> String {
     let lower = output.to_lowercase();
     if lower.contains("please tell me who you are") || lower.contains("unable to auto-detect email address") {
-        return "Git 提交身份未配置：请先设置 git config user.name 和 git config user.email。".into();
+        return t!("git_commit_identity_not_configured_set_git_config");
     }
     if lower.contains("nothing to commit") {
-        return "没有可提交的改动。".into();
+        return t!("there_are_no_changes_commit");
     }
     match first_line(output) {
-        Some(line) => format!("git commit 失败：{line}"),
-        None => "git commit 失败".into(),
+        Some(line) => t!("git_commit_failed_2", line = line),
+        None => t!("git_commit_failed"),
     }
 }
 
@@ -1042,7 +1040,7 @@ fn head_tree_entry(repo: &str, rel: &str) -> Result<Option<(String, String)>, Co
     let mut argv = args(&["ls-tree", "-z", "--full-tree", "HEAD", "--"]);
     argv.push(rel.to_string());
     let out = git_with(repo, &argv, None, None)
-        .map_err(|e| CommitFailure::message(format!("读取 HEAD 中的 `{rel}` 失败：{e}")))?;
+        .map_err(|e| CommitFailure::message(t!("failed_read_head_2", rel = rel, e = e)))?;
     if out.status != Some(0) {
         return Ok(None);
     }
@@ -1071,23 +1069,18 @@ fn seed_old_content(
     env: (&str, &str),
 ) -> Result<(), CommitFailure> {
     let Some((mode, sha)) = head_tree_entry(repo, old_rel)? else {
-        return Err(CommitFailure::message(format!(
-            "`{rel}` 由 `{old_rel}` 重命名/复制而来，但 HEAD 中没有该旧路径，无法按勾选的改动块构造提交；请改用原生提交后再推送 Gerrit。"
-        )));
+        return Err(CommitFailure::message(t!("was_renamed_copied_but_head_has_no_such", rel = rel, old_rel = old_rel)));
     };
     let mut argv = args(&["update-index", "--add", "--cacheinfo"]);
     argv.push(mode);
     argv.push(sha);
     argv.push(rel.to_string());
     let out = git_with(repo, &argv, Some(env), None)
-        .map_err(|e| CommitFailure::message(format!("准备重命名文件的提交内容失败（{rel}）：{e}")))?;
+        .map_err(|e| CommitFailure::message(t!("failed_prepare_renamed_file_s_content_2", rel = rel, e = e)))?;
     if out.status != Some(0) {
         let detail = crate::compose_output(&out.stdout, &out.stderr);
         return Err(CommitFailure {
-            error: format!(
-                "准备重命名文件的提交内容失败（{rel}）：{}",
-                first_line(&detail).unwrap_or_else(|| "git update-index 失败".into())
-            ),
+            error: t!("failed_prepare_renamed_file_s_content_4", rel = rel, p0 = first_line(&detail).unwrap_or_else(|| t!("git_update_index_failed"))),
             output: detail,
         });
     }
@@ -1095,14 +1088,11 @@ fn seed_old_content(
         let mut remove = args(&["update-index", "--force-remove"]);
         remove.push(old_rel.to_string());
         let out = git_with(repo, &remove, Some(env), None)
-            .map_err(|e| CommitFailure::message(format!("准备重命名文件的提交内容失败（{old_rel}）：{e}")))?;
+            .map_err(|e| CommitFailure::message(t!("failed_prepare_renamed_file_s_content", old_rel = old_rel, e = e)))?;
         if out.status != Some(0) {
             let detail = crate::compose_output(&out.stdout, &out.stderr);
             return Err(CommitFailure {
-                error: format!(
-                    "准备重命名文件的提交内容失败（{old_rel}）：{}",
-                    first_line(&detail).unwrap_or_else(|| "git update-index 失败".into())
-                ),
+                error: t!("failed_prepare_renamed_file_s_content_3", old_rel = old_rel, p0 = first_line(&detail).unwrap_or_else(|| t!("git_update_index_failed"))),
                 output: detail,
             });
         }
@@ -1125,45 +1115,37 @@ pub fn commit_draft(
     progress: &mut Progress<'_>,
 ) -> Result<CommitOutcome, CommitFailure> {
     if draft.changes.is_empty() && !draft.amend {
-        return Err(CommitFailure::message("提交窗口中没有已勾选的改动。"));
+        return Err(CommitFailure::message(t!("no_changes_are_checked_commit_window")));
     }
     if !draft.amend && draft.message.trim().is_empty() {
-        return Err(CommitFailure::message("提交信息为空：请先在提交窗口填写提交信息。"));
+        return Err(CommitFailure::message(t!("commit_message_empty_fill_it_commit_window_first")));
     }
     for change in &draft.changes {
         if change.truncated {
             let name = relative_to_repo(repo, &change.path).unwrap_or_else(|| change.path.clone());
-            return Err(CommitFailure::message(format!(
-                "`{name}` 的改动摘要超过 1 MiB 上限，无法一步提交并推送；请改用原生提交后再推送 Gerrit。"
-            )));
+            return Err(CommitFailure::message(t!("change_summary_exceeds_1_mib_limit_so_commit", name = name)));
         }
     }
 
     let dir_out = git_with(repo, &args(&["rev-parse", "--absolute-git-dir"]), None, None)
-        .map_err(|e| CommitFailure::message(format!("无法定位 Git 目录：{e}")))?;
+        .map_err(|e| CommitFailure::message(t!("cannot_locate_git_directory_3", e = e)))?;
     if dir_out.status != Some(0) {
-        return Err(CommitFailure::message(format!(
-            "无法定位 Git 目录：{}",
-            first_line(&dir_out.stderr).unwrap_or_default()
-        )));
+        return Err(CommitFailure::message(t!("cannot_locate_git_directory_2", p0 = first_line(&dir_out.stderr).unwrap_or_default())));
     }
     let git_dir = normalized_path(dir_out.stdout.trim());
     if git_dir.is_empty() {
-        return Err(CommitFailure::message("无法定位 Git 目录"));
+        return Err(CommitFailure::message(t!("cannot_locate_git_directory")));
     }
     let index_path = temp_index_path(repo, &git_dir);
     let env = ("GIT_INDEX_FILE", index_path.as_str());
 
     let head_out = git_with(repo, &args(&["rev-parse", "--verify", "--quiet", "HEAD"]), None, None)
-        .map_err(|e| CommitFailure::message(format!("读取 HEAD 失败：{e}")))?;
+        .map_err(|e| CommitFailure::message(t!("failed_read_head", e = e)))?;
     let seed_args = if head_out.status == Some(0) { args(&["read-tree", "HEAD"]) } else { args(&["read-tree", "--empty"]) };
     let seed = git_with(repo, &seed_args, Some(env), None)
-        .map_err(|e| CommitFailure::message(format!("初始化提交索引失败：{e}")))?;
+        .map_err(|e| CommitFailure::message(t!("failed_initialize_commit_index_2", e = e)))?;
     if seed.status != Some(0) {
-        return Err(CommitFailure::message(format!(
-            "初始化提交索引失败：{}",
-            first_line(&seed.stderr).unwrap_or_default()
-        )));
+        return Err(CommitFailure::message(t!("failed_initialize_commit_index", p0 = first_line(&seed.stderr).unwrap_or_default())));
     }
 
     let mut touched: Vec<String> = Vec::new();
@@ -1172,19 +1154,14 @@ pub fn commit_draft(
         let rel = match relative_to_repo(repo, &change.path) {
             Some(rel) if safe_rel(&rel) => rel,
             _ => {
-                return Err(CommitFailure::message(format!(
-                    "无法解析提交窗口中的文件路径：{}",
-                    change.path
-                )))
+                return Err(CommitFailure::message(t!("cannot_resolve_file_path_commit_window", p0 = change.path)))
             }
         };
         let old_rel = match change.old_path.as_deref() {
             Some(path) => match relative_to_repo(repo, path) {
                 Some(rel) if safe_rel(&rel) => Some(rel),
                 _ => {
-                    return Err(CommitFailure::message(format!(
-                        "无法解析提交窗口中的旧文件路径：{path}"
-                    )))
+                    return Err(CommitFailure::message(t!("cannot_resolve_old_file_path_commit_window", path = path)))
                 }
             },
             None => None,
@@ -1202,8 +1179,8 @@ pub fn commit_draft(
         }
         // Keep the host's 60 s commit budget alive and honour a cancel before the
         // commit exists; nothing has been committed yet, so stopping is safe.
-        if !progress(i as u32 + 1, &format!("正在构造提交内容（{}/{}）：{rel}", i + 1, total)) {
-            return Err(CommitFailure::message("已取消：没有产生提交。"));
+        if !progress(i as u32 + 1, &t!("building_commit_content", p0 = i + 1, p1 = total, p2 = rel)) {
+            return Err(CommitFailure::message(t!("cancelled_no_commit_was_created")));
         }
         // A new or removed file is in the commit as a whole; every other status
         // carries only the blocks the user kept, so stage exactly those blocks.
@@ -1225,14 +1202,11 @@ pub fn commit_draft(
                     Some(env),
                     Some(&patch),
                 )
-                .map_err(|e| CommitFailure::message(format!("构造提交内容失败（{rel}）：{e}")))?;
+                .map_err(|e| CommitFailure::message(t!("failed_build_commit_content", rel = rel, e = e)))?;
                 if out.status != Some(0) {
                     let detail = crate::compose_output(&out.stdout, &out.stderr);
                     return Err(CommitFailure {
-                        error: format!(
-                            "无法按提交窗口的勾选内容构造提交（{rel}）：{}",
-                            first_line(&detail).unwrap_or_else(|| "git apply 失败".into())
-                        ),
+                        error: t!("cannot_build_commit_checked_content_commit_window", rel = rel, p0 = first_line(&detail).unwrap_or_else(|| t!("git_apply_failed"))),
                         output: detail,
                     });
                 }
@@ -1241,8 +1215,8 @@ pub fn commit_draft(
         }
     }
 
-    if !progress(total, "正在执行 git commit…") {
-        return Err(CommitFailure::message("已取消：没有产生提交。"));
+    if !progress(total, &t!("running_git_commit")) {
+        return Err(CommitFailure::message(t!("cancelled_no_commit_was_created")));
     }
     let mut commit_args = args(&["commit", "--cleanup=whitespace"]);
     if draft.amend {
@@ -1256,12 +1230,12 @@ pub fn commit_draft(
         commit_args.push("--no-edit".into());
     }
     let out = git_with(repo, &commit_args, Some(env), if send_message { Some(draft.message.as_str()) } else { None })
-        .map_err(|e| CommitFailure::message(format!("执行 git commit 失败：{e}")))?;
+        .map_err(|e| CommitFailure::message(t!("failed_run_git_commit", e = e)))?;
     if out.status != Some(0) {
         let output = crate::compose_output(&out.stdout, &out.stderr);
         return Err(CommitFailure { error: commit_error_message(&output), output });
     }
-    let hash = head_commit(repo).map_err(|e| CommitFailure::message(format!("读取新提交失败：{e}")))?;
+    let hash = head_commit(repo).map_err(|e| CommitFailure::message(t!("failed_read_new_commit", e = e)))?;
     let mut warning = None;
     if !touched.is_empty() {
         let mut reset_args = args(&["--literal-pathspecs", "reset", "-q", "HEAD", "--"]);
@@ -1272,10 +1246,7 @@ pub fn commit_draft(
             Err(e) => e.to_string(),
         };
         if !detail.trim().is_empty() {
-            warning = Some(format!(
-                "已提交，但同步真实索引失败（{}）。这些文件可能仍显示为已暂存，请执行 git reset 修正。",
-                first_line(&detail).unwrap_or_else(|| "git reset 失败".into())
-            ));
+            warning = Some(t!("committed_but_syncing_real_index_failed_these_files", p0 = first_line(&detail).unwrap_or_else(|| t!("git_reset_failed"))));
         }
     }
     Ok(CommitOutcome {

@@ -1,6 +1,7 @@
 (function () {
   "use strict";
 
+  const I18N = window.I18N;
   const $ = (id) => document.getElementById(id);
 
   const el = {
@@ -105,12 +106,12 @@
   let precheckTimer = 0;
 
   const VERDICT_LABELS = {
-    new: "新建 Change",
-    update: "更新补丁集",
-    noop: "已是最新补丁集",
-    merged: "已合并",
-    abandoned: "已废弃",
-    "branch-mismatch": "分支不符",
+    get new() { return I18N.t("new_change"); },
+    get update() { return I18N.t("update_patch_set"); },
+    get noop() { return I18N.t("up_date"); },
+    get merged() { return I18N.t("merged"); },
+    get abandoned() { return I18N.t("abandoned"); },
+    get "branch-mismatch"() { return I18N.t("branch_mismatch"); },
   };
 
   // ---------------------------------------------------------------- helpers
@@ -131,6 +132,10 @@
 
   function show(node, visible) {
     if (node) node.classList.toggle("hidden", !visible);
+  }
+
+  function joinList(items) {
+    return items.join(I18N.t("list_separator"));
   }
 
   function shortHash(hash) {
@@ -200,14 +205,14 @@
   function copyText(text) {
     const value = text == null ? "" : String(text);
     if (!value || value === "—") {
-      toast("没有可复制的内容");
+      toast(I18N.t("nothing_copy"));
       return;
     }
     // The page runs in a sandboxed frame the system clipboard rejects, so the
     // plugin performs the copy through the host's clipboard API.
     const id = ++copySeq;
     const timer = setTimeout(() => {
-      if (copyWaiters.delete(id)) toast("复制超时，请手动选择文本复制");
+      if (copyWaiters.delete(id)) toast(I18N.t("copy_timed_out_select_text_copy_manually"));
     }, 2000);
     copyWaiters.set(id, timer);
     send({ op: "copy", id: id, text: value });
@@ -220,8 +225,8 @@
     copyWaiters.delete(msg.id);
     toast(
       msg.ok
-        ? "已复制到剪贴板"
-        : "复制失败：请在 Settings › Plugins 中允许 clipboard 权限，或手动选择文本复制"
+        ? I18N.t("copied_clipboard")
+        : I18N.t("copy_failed_allow_clipboard_permission_settings_plugins")
     );
   }
 
@@ -286,36 +291,36 @@
 
   function statusLabel(status) {
     const labels = {
-      added: "新增",
-      modified: "修改",
-      deleted: "删除",
-      renamed: "重命名",
-      copied: "复制",
-      "type-changed": "类型变更",
+      added: I18N.t("added"),
+      modified: I18N.t("modified"),
+      deleted: I18N.t("deleted"),
+      renamed: I18N.t("renamed"),
+      copied: I18N.t("copied"),
+      "type-changed": I18N.t("type_changed"),
     };
-    return labels[status] || status || "变更";
+    return labels[status] || status || I18N.t("changed");
   }
 
   function renderPending() {
     const pending = s.sel && s.sel.pending;
     const commitMode = !!pending;
     s.mode = commitMode ? "commit" : "push";
-    setText(el.commitsTitle, commitMode ? "未推送的提交（与本次提交一起推送）" : "提交");
+    setText(el.commitsTitle, commitMode ? I18N.t("unpushed_commits_pushed_commit") : I18N.t("commits"));
     show(el.pendingCard, commitMode);
     const hasCommits = ((s.sel && s.sel.commits) || []).length > 0;
     show(el.commitsCard, !commitMode || hasCommits);
     if (!commitMode) return;
     el.pendingNotice.innerHTML = "";
     if (pending.warning) el.pendingNotice.appendChild(noticeNode("warn", pending.warning));
-    setText(el.pendingSummary, (pending.amend ? "Amend · " : "") + (pending.fileCount || 0) + " 个文件");
-    setText(el.pendingMessage, pending.message ? pending.message : "（提交信息为空）");
+    setText(el.pendingSummary, (pending.amend ? "Amend · " : "") + I18N.t("files", { count: pending.fileCount || 0 }));
+    setText(el.pendingMessage, pending.message ? pending.message : I18N.t("commit_message_empty"));
     el.pendingMessage.title = pending.message || "";
     el.pendingFiles.innerHTML = "";
     const files = pending.changes || [];
     if (!files.length) {
       const empty = document.createElement("div");
       empty.className = "empty-commits";
-      empty.textContent = pending.amend ? "没有文件改动（仅修改提交信息 / Amend）" : "没有文件改动";
+      empty.textContent = pending.amend ? I18N.t("no_file_changes_commit_message_amended_only") : I18N.t("no_file_changes");
       el.pendingFiles.appendChild(empty);
     }
     for (const file of files) {
@@ -353,8 +358,8 @@
         noticeNode(
           "info",
           commitMode
-            ? "没有之前未推送的提交；本次提交后只推送本次新提交。"
-            : "没有待推送的提交：当前分支相对于 " + (sel.remote || "origin") + "/" + (sel.target || "master") + " 没有领先提交。"
+            ? I18N.t("no_previous_unpushed_commits_only_new_commit")
+            : I18N.t("no_commits_push_current_branch_not_ahead", { remote: sel.remote || "origin", target: sel.target || "master" })
         )
       );
     }
@@ -362,7 +367,7 @@
       el.commitsNotice.appendChild(
         noticeNode(
           "warn",
-          "没有找到远端跟踪分支 " + sel.remote + "/" + sel.target + "，无法准确计算领先提交；下面列出当前分支最近 " + commits.length + " 个提交，请确认目标分支。"
+          I18N.t("remote_tracking_branch_not_found_ahead_commits", { remote: sel.remote, target: sel.target, count: commits.length })
         )
       );
     }
@@ -370,28 +375,21 @@
       el.commitsNotice.appendChild(
         noticeNode(
           "warn",
-          "当前分支相对 " +
-            sel.remote +
-            "/" +
-            sel.target +
-            " 领先 " +
-            sel.aheadCount +
-            " 个提交，列表只显示最新的 " +
-            commits.length +
-            " 个；推送时会连同更早的提交一起推送" +
-            (commitMode ? "，列表之外更早的提交无法在这里检查 Change-Id。" : "。")
+          commitMode
+            ? I18N.t("current_branch_commits_ahead_only_latest_are_2", { remote: sel.remote, target: sel.target, ahead: sel.aheadCount, shown: commits.length })
+            : I18N.t("current_branch_commits_ahead_only_latest_are", { remote: sel.remote, target: sel.target, ahead: sel.aheadCount, shown: commits.length })
         )
       );
     }
     if (sel.branch === "HEAD") {
-      el.commitsNotice.appendChild(noticeNode("warn", "当前处于分离头指针（detached HEAD）状态，将按所选提交的 SHA 推送。"));
+      el.commitsNotice.appendChild(noticeNode("warn", I18N.t("detached_head_selected_commit_will_be_pushed")));
     }
     if (sel.dirtyFiles > 0 && !commitMode) {
       // During amend confirmation the panel itself lists the worktree changes,
       // so the generic dirty warning is redundant (and misleading) there.
       if (!s.amendConfirm) {
         el.commitsNotice.appendChild(
-          noticeNode("warn", "工作区有 " + sel.dirtyFiles + " 项未提交的改动，它们不会被推送；只会推送已提交的内容。")
+          noticeNode("warn", I18N.t("working_tree_has_uncommitted_changes_they_will", { count: sel.dirtyFiles }))
         );
       }
       // Amend-and-push: fold the tracked worktree changes into HEAD and send
@@ -402,9 +400,9 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "btn";
-        btn.textContent = s.amendConfirm ? "收起 Amend 确认" : "Amend 并更新补丁集…";
+        btn.textContent = s.amendConfirm ? I18N.t("collapse_amend_confirmation") : I18N.t("amend_update_patch_set");
         btn.disabled = s.pushing;
-        btn.title = "把工作区已跟踪文件的改动并入 HEAD（保留提交信息与 Change-Id），推送新补丁集更新原 Change";
+        btn.title = I18N.t("fold_tracked_working_tree_changes_head_keeping");
         btn.addEventListener("click", () => {
           if (s.pushing) return;
           s.amendConfirm = !s.amendConfirm;
@@ -417,7 +415,7 @@
         if (s.pushing && s.amendPushing) {
           const busy = document.createElement("span");
           busy.className = "notice-sub";
-          busy.textContent = "正在 Amend 并推送…";
+          busy.textContent = I18N.t("amending_pushing");
           row.appendChild(busy);
         }
         el.commitsNotice.appendChild(row);
@@ -446,8 +444,8 @@
       const title = document.createElement("div");
       title.className = "notice-title";
       title.textContent = commitMode
-        ? missing.length + " 个已有未推送提交缺少 Change-Id，按此推送时 Gerrit 通常会拒绝。"
-        : missing.length + " 个将推送的提交缺少 Change-Id，Gerrit 通常会拒绝推送。";
+        ? I18N.t("existing_unpushed_commits_have_no_change_id", { count: missing.length })
+        : I18N.t("commits_push_have_no_change_id_gerrit", { count: missing.length });
       body.appendChild(title);
       // One-click fix for HEAD only: amend --no-edit lets the installed
       // commit-msg hook generate the Change-Id. Older commits need rebase.
@@ -459,9 +457,9 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "btn";
-        btn.textContent = "Amend HEAD 补 Change-Id";
+        btn.textContent = I18N.t("amend_head_add_change_id");
         btn.disabled = s.amending;
-        btn.title = "git commit --amend --no-edit：由已安装的 commit-msg 钩子为 HEAD 生成 Change-Id；用 HEAD 播种的临时索引提交，暂存区改动不受影响；只修复最新提交";
+        btn.title = I18N.t("git_commit_amend_no_edit_installed_commit");
         btn.addEventListener("click", () => {
           if (s.amending) return;
           s.amending = true;
@@ -474,7 +472,7 @@
         if (s.amending) {
           const busy = document.createElement("span");
           busy.className = "notice-sub";
-          busy.textContent = "正在 amend…";
+          busy.textContent = I18N.t("amending");
           row.appendChild(busy);
         }
         body.appendChild(row);
@@ -494,7 +492,7 @@
       if (sel.hookHint) {
         const sub = document.createElement("div");
         sub.className = "notice-sub";
-        sub.textContent = "安装 commit-msg 钩子（在仓库根目录执行）：";
+        sub.textContent = I18N.t("install_commit_msg_hook_run_repository_root");
         body.appendChild(sub);
         const code = document.createElement("code");
         code.className = "inline-code";
@@ -502,7 +500,7 @@
         body.appendChild(code);
         const sub2 = document.createElement("div");
         sub2.className = "notice-sub";
-        sub2.textContent = "安装后执行 git commit --amend --no-edit，为已有提交补齐 Change-Id。";
+        sub2.textContent = I18N.t("then_run_git_commit_amend_no_edit");
         body.appendChild(sub2);
       }
       const ack = document.createElement("label");
@@ -515,7 +513,7 @@
         updatePushEnabled();
       });
       const ackText = document.createElement("span");
-      ackText.textContent = "我已了解风险，仍然推送缺少 Change-Id 的提交";
+      ackText.textContent = I18N.t("i_understand_risk_still_push_commits_without");
       ack.appendChild(cb);
       ack.appendChild(ackText);
       body.appendChild(ack);
@@ -537,9 +535,10 @@
         el.commitsNotice.appendChild(
           noticeNode(
             "warn",
-            older.length + " 个更早的提交对应的 Change 已废弃：" +
-              older.map((c) => "#" + c.number + "（已废弃）").join("、") +
-              "。点击「推送到 Gerrit」可在处理页恢复或换新 Change-Id。"
+            I18N.t("earlier_commits_belong_abandoned_changes_click_push", {
+              count: older.length,
+              changes: joinList(older.map((c) => I18N.t("abandoned_2", { number: c.number }))),
+            })
           )
         );
       }
@@ -548,13 +547,12 @@
     if (commits.length) {
       const aheadTotal = sel.aheadCount || commits.length;
       let summary = commitMode
-        ? "已有 " + aheadTotal + " 个未推送提交"
-        : "将推送 " +
-          (sel.commitsTruncated ? includedCount() : included.length) +
-          " / " +
-          (sel.commitsTruncated ? aheadTotal : commits.length) +
-          " 个提交";
-      if (missing.length) summary += " · " + missing.length + " 个缺少 Change-Id";
+        ? I18N.t("existing_unpushed_commits", { count: aheadTotal })
+        : I18N.t("pushing_commits", {
+          included: sel.commitsTruncated ? includedCount() : included.length,
+          total: sel.commitsTruncated ? aheadTotal : commits.length,
+        });
+      if (missing.length) summary += I18N.t("missing_change_id", { count: missing.length });
       setText(el.commitSummary, summary);
     } else {
       setText(el.commitSummary, "");
@@ -585,7 +583,7 @@
       main.className = "commit-main";
       const subject = document.createElement("div");
       subject.className = "commit-subject";
-      subject.textContent = commit.subject || "(无提交信息)";
+      subject.textContent = commit.subject || I18N.t("no_commit_message");
       const meta = document.createElement("div");
       meta.className = "commit-meta";
       meta.textContent = shortHash(commit.hash) + " · " + (commit.author || "") + " · " + formatDate(commit.date);
@@ -603,12 +601,12 @@
       if (i === idx && !commitMode) {
         const tipBadge = document.createElement("span");
         tipBadge.className = "badge tip";
-        tipBadge.textContent = "推送至此";
+        tipBadge.textContent = I18N.t("push_up_here");
         badges.appendChild(tipBadge);
       }
       const cid = document.createElement("span");
       cid.className = "badge " + (commit.hasChangeId ? "ok" : "missing");
-      cid.textContent = commit.hasChangeId ? "Change-Id ✓" : "缺少 Change-Id";
+      cid.textContent = commit.hasChangeId ? "Change-Id ✓" : I18N.t("missing_change_id_2");
       badges.appendChild(cid);
       const verdict = verdictOf(commit.hash);
       if (verdict && VERDICT_LABELS[verdict]) {
@@ -618,12 +616,12 @@
         const info = precheckInfoOf(commit.hash);
         if (info && verdict === "branch-mismatch") {
           const kind = closedKind(info);
-          const stLabel = kind === "merged" ? "已合并" : kind === "abandoned" ? "已废弃" : "评审中";
-          vb.title = "该提交的 Change-Id 在 Gerrit 上有 Change #" + info.number + "（分支 " + info.branch + "，" + stLabel + "），但目标分支 " + normalizeTargetLabel(el.targetInput.value) + " 上还没有对应 Change（常见于 cherry-pick 跨分支）：推送会在目标分支新建一个 Change，不会更新分支 " + info.branch + " 上的那个。";
+          const stLabel = kind === "merged" ? I18N.t("merged") : kind === "abandoned" ? I18N.t("abandoned") : I18N.t("review");
+          vb.title = I18N.t("commit_s_change_id_has_change_gerrit", { number: info.number, branch: info.branch, status: stLabel, target: normalizeTargetLabel(el.targetInput.value) });
         } else if (info && verdict === "merged") {
-          vb.title = "原 Change #" + info.number + " 已合并进分支 " + info.branch + "：该提交已在远端分支历史中，推送时 Gerrit 会自动跳过（本地远端引用未刷新时仍会列在这里）。";
+          vb.title = I18N.t("original_change_merged_branch_commit_already_remote", { number: info.number, branch: info.branch });
         } else if (info && verdict === "abandoned") {
-          vb.title = "原 Change #" + info.number + " 已废弃，Gerrit 拒收新补丁集；点击「推送到 Gerrit」进入处理页恢复或换新。";
+          vb.title = I18N.t("original_change_abandoned_gerrit_rejects_new_patch", { number: info.number });
         }
         badges.appendChild(vb);
       }
@@ -660,12 +658,10 @@
     const title = document.createElement("div");
     title.className = "notice-title";
     const dest = s.preview.destination || "refs/for/" + normalizeTargetLabel(el.targetInput.value);
-    const tail = "（" + shortHash(head.hash) + " " + (head.subject || "") +
-      "），保留提交信息与 Change-Id，然后推送到 " + (sel.remote || "origin") + " · " + dest + "。";
     panel.appendChild(title);
     const sub = document.createElement("div");
     sub.className = "notice-sub";
-    sub.textContent = "勾选要并入的文件（含已暂存改动），未勾选的保留在工作区；推送更新原 Change 的补丁集。";
+    sub.textContent = I18N.t("select_files_fold_including_staged_changes_unchecked");
     panel.appendChild(sub);
     const selectRow = document.createElement("div");
     selectRow.className = "amend-select-row";
@@ -674,7 +670,7 @@
     const all = document.createElement("input");
     all.type = "checkbox";
     const allText = document.createElement("span");
-    allText.textContent = "全选";
+    allText.textContent = I18N.t("select_all");
     allWrap.appendChild(all);
     allWrap.appendChild(allText);
     const count = document.createElement("span");
@@ -716,7 +712,7 @@
     if (wt.truncated) {
       const tr = document.createElement("div");
       tr.className = "notice-sub";
-      tr.textContent = "文件较多，仅列出前 " + files.length + " 个（共 " + wt.total + " 个）；勾选与全选只作用于列出的文件，未列出的不会并入。";
+      tr.textContent = I18N.t("too_many_files_showing_first_selections_select", { shown: files.length, total: wt.total });
       panel.appendChild(tr);
     }
     const actions = document.createElement("div");
@@ -724,12 +720,12 @@
     const ok = document.createElement("button");
     ok.type = "button";
     ok.className = "btn primary";
-    ok.textContent = "确认 Amend 并推送";
+    ok.textContent = I18N.t("confirm_amend_push");
     ok.addEventListener("click", doAmendPush);
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.className = "btn";
-    cancel.textContent = "取消";
+    cancel.textContent = I18N.t("cancel");
     cancel.disabled = s.pushing;
     cancel.addEventListener("click", () => {
       s.amendConfirm = false;
@@ -742,15 +738,21 @@
     panel.appendChild(actions);
     // In-place refresh keeps the file list's scroll position while checking.
     function sync() {
-      title.textContent = "将把 " + selected.size + " 个文件的改动并入 HEAD" + tail;
-      count.textContent = "已选 " + selected.size + " / " + files.length + " 个文件";
+      title.textContent = I18N.t("fold_changes_files_head_keeping_commit_message", {
+        count: selected.size,
+        hash: shortHash(head.hash),
+        subject: head.subject || "",
+        remote: sel.remote || "origin",
+        dest: dest,
+      });
+      count.textContent = I18N.t("files_selected", { selected: selected.size, total: files.length });
       all.checked = files.length > 0 && selected.size === files.length;
       all.indeterminate = selected.size > 0 && selected.size < files.length;
       const missingReq = missingRequiredFields();
       ok.disabled = s.pushing || selected.size === 0 || missingReq.length > 0;
       ok.title = selected.size === 0
-        ? "请至少勾选一个要并入的文件"
-        : missingReq.length ? "必填项未填写：" + missingReq.map((f) => f.label).join("、") : "";
+        ? I18N.t("select_least_one_file_include")
+        : missingReq.length ? I18N.t("required_fields_are_empty", { fields: joinList(missingReq.map((f) => f.label)) }) : "";
     }
     all.addEventListener("change", () => {
       selected.clear();
@@ -773,7 +775,7 @@
     if (!paths.length) return;
     const missingReq = missingRequiredFields();
     if (missingReq.length) {
-      toast("必填项未填写：" + missingReq.map((f) => f.label).join("、"));
+      toast(I18N.t("required_fields_are_empty", { fields: joinList(missingReq.map((f) => f.label)) }));
       return;
     }
     s.pushing = true;
@@ -827,8 +829,8 @@
   // gates every push on the same rules; the page mirrors them so the button,
   // field marks and footer explain the block before anything is sent.
   const REQUIRED_FIELDS = [
-    { key: "reviewers", label: "审核人", filled: (v) => parseTokens(v).length > 0 },
-    { key: "cc", label: "抄送人", filled: (v) => parseTokens(v).length > 0 },
+    { key: "reviewers", get label() { return I18N.t("reviewers"); }, filled: (v) => parseTokens(v).length > 0 },
+    { key: "cc", get label() { return I18N.t("cc"); }, filled: (v) => parseTokens(v).length > 0 },
     { key: "topic", label: "Topic", filled: (v) => !!v.trim() },
     { key: "hashtags", label: "Hashtags", filled: (v) => parseTokens(v).some((t) => t.replace(/^#+/, "") !== "") },
   ];
@@ -891,67 +893,70 @@
     // second-level handling page (recover / re-precheck / push again).
     el.btnPush.disabled = disabled;
     el.btnPush.classList.toggle("busy", s.pushing);
-    if (s.pushing) el.btnPush.textContent = s.amendPushing ? "Amend 并推送中…" : commitMode ? "提交并推送中…" : "推送中…";
-    else el.btnPush.textContent = commitMode ? "提交并推送 Gerrit" : "推送到 Gerrit";
+    if (s.pushing) el.btnPush.textContent = s.amendPushing ? I18N.t("amending_pushing_2") : commitMode ? I18N.t("committing_pushing") : I18N.t("pushing");
+    else el.btnPush.textContent = commitMode ? I18N.t("commit_push_gerrit") : I18N.t("push_gerrit");
 
     if (s.fatal || !s.sel) return;
     if (s.pushing) {
-      setStatus(s.amendPushing ? "正在 Amend 并推送到 Gerrit，请稍候…" : commitMode ? "正在提交并推送到 Gerrit，请稍候…" : "正在推送到 Gerrit，请稍候…", "");
+      setStatus(s.amendPushing ? I18N.t("amending_pushing_gerrit_please_wait") : commitMode ? I18N.t("committing_pushing_gerrit_please_wait") : I18N.t("pushing_gerrit_please_wait"), "");
     } else if (s.loading) {
-      setStatus("正在读取仓库信息…", "");
+      setStatus(I18N.t("loading_repository_info"), "");
     } else if (s.amendConfirm) {
-      setStatus("请勾选要并入 HEAD 的文件并核对清单，确认后推送新补丁集", "");
+      setStatus(I18N.t("select_files_fold_head_review_list_confirm"), "");
     } else if (s.sel.pushBlocked) {
       setStatus(s.sel.pushBlocked, "error");
     } else if (missingReq.length) {
-      setStatus("必填项未填写：" + missingReq.map((f) => f.label).join("、") + "（设置 › 插件 › Gerrit Push 可调整必填项）", "error");
+      setStatus(I18N.t("required_fields_are_empty_adjust_settings_plugins", { fields: joinList(missingReq.map((f) => f.label)) }), "error");
     } else if (s.intercept) {
       // On the handling page the footer describes the page state, not the
       // form-level "click push to enter" hint (which would be redundant).
       const c = closedIncluded();
       if (c.length) {
-        setStatus("已拦截：原 Change #" + c[0].number + (closedKind(c[0]) === "abandoned" ? " 已废弃" : " 已合并") + "，请在上方处理后再推送", "error");
+        const kind = closedKind(c[0]);
+        setStatus(kind === "abandoned"
+          ? I18N.t("intercepted_original_change_abandoned_resolve_it_above", { number: c[0].number })
+          : I18N.t("intercepted_original_change_merged_resolve_it_above", { number: c[0].number }), "error");
       } else {
-        setStatus("预检通过，可以推送", "ok");
+        setStatus(I18N.t("pre_check_passed_ready_push"), "ok");
       }
     } else if (precheckAllNoop()) {
-      setStatus("将推送的提交已是各自 Change 的最新补丁集，无需推送；有新改动请用「Amend 并更新补丁集」", "");
+      setStatus(I18N.t("commits_push_are_already_latest_patch_set"), "");
     } else if (closedIncluded().length) {
-      setStatus(closedIncluded().length + " 个将推送的 Change 已废弃（Abandoned），点击「推送到 Gerrit」进入处理页", "error");
+      setStatus(I18N.t("changes_push_are_abandoned_click_push_gerrit", { count: closedIncluded().length }), "error");
     } else if (commitMode && pending && pending.warning) {
       setStatus(pending.warning, "error");
     } else if (s.preview.error) {
       setStatus(s.preview.error, "error");
     } else if (!el.targetInput.value.trim()) {
-      setStatus("请填写目标分支", "error");
+      setStatus(I18N.t("enter_target_branch"), "error");
     } else if (commitMode) {
       const previous = s.sel.commits || [];
       const missing = previous.filter((c) => !c.hasChangeId);
       const count = pending ? pending.fileCount || 0 : 0;
-      const together = previous.length ? "，并连同 " + previous.length + " 个已有未推送提交" : "";
+      const together = previous.length ? I18N.t("together_existing_unpushed_commits", { count: previous.length }) : "";
       if (missing.length && !s.allowMissing) {
-        setStatus("请先勾选确认已有未推送提交缺少 Change-Id", "error");
+        setStatus(I18N.t("confirm_existing_unpushed_commits_missing_change_id"), "error");
       } else if (s.previewPending) {
         setStatus(
-          "将先提交 " + count + " 个文件" + together + " 一起推送到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value),
+          I18N.t("will_commit_files_then_push", { count: count, together: together, remote: s.sel.remote, dest: "refs/for/" + normalizeTargetLabel(el.targetInput.value) }),
           ""
         );
       } else if (s.preview.destination) {
-        setStatus("将先提交 " + count + " 个文件" + together + " 一起推送到 " + s.sel.remote + " · " + s.preview.destination, "");
+        setStatus(I18N.t("will_commit_files_then_push", { count: count, together: together, remote: s.sel.remote, dest: s.preview.destination }), "");
       } else {
         setStatus("", "");
       }
     } else if (!(s.sel.commits || []).length) {
-      setStatus("没有可推送的提交", "");
+      setStatus(I18N.t("no_commits_push"), "");
     } else {
       const inc = includedCommits();
       const missing = inc.filter((c) => !c.hasChangeId);
       if (missing.length && !s.allowMissing) {
-        setStatus("请先勾选确认缺少 Change-Id 的提交", "error");
+        setStatus(I18N.t("confirm_commits_missing_change_id_first"), "error");
       } else if (s.previewPending) {
-        setStatus("将推送 " + includedCount() + " 个提交到 " + s.sel.remote + " · refs/for/" + normalizeTargetLabel(el.targetInput.value), "");
+        setStatus(I18N.t("will_push_commits", { count: includedCount(), remote: s.sel.remote, dest: "refs/for/" + normalizeTargetLabel(el.targetInput.value) }), "");
       } else if (s.preview.destination) {
-        setStatus("将推送 " + includedCount() + " 个提交到 " + s.sel.remote + " · " + s.preview.destination, "");
+        setStatus(I18N.t("will_push_commits", { count: includedCount(), remote: s.sel.remote, dest: s.preview.destination }), "");
       } else {
         setStatus("", "");
       }
@@ -1000,19 +1005,19 @@
   // ---------------------------------------------------------------- state flow
 
   function showFatal(message, projectRoot) {
-    s.fatal = message || "未知错误";
+    s.fatal = message || I18N.t("unknown_error");
     s.loading = false;
     show(el.loading, false);
     show(el.main, false);
     show(el.fatal, true);
-    setText(el.fatalText, message || "未知错误");
+    setText(el.fatalText, message || I18N.t("unknown_error"));
     setText(el.repoPath, projectRoot || "");
     el.repoPath.title = projectRoot || "";
     el.btnRefresh.classList.remove("busy");
     el.btnRefresh.disabled = false;
     el.btnPush.disabled = true;
     show(el.btnBack, false);
-    el.btnClose.textContent = "关闭";
+    el.btnClose.textContent = I18N.t("close");
     setStatus("", "");
   }
 
@@ -1043,12 +1048,12 @@
     show(el.fatal, false);
     show(el.main, false);
     show(el.btnBack, false);
-    el.btnBack.textContent = "返回修改";
+    el.btnBack.textContent = I18N.t("back_edit");
     show(el.btnPush, true);
-    el.btnClose.textContent = "取消";
+    el.btnClose.textContent = I18N.t("cancel");
     el.btnRefresh.disabled = true;
     el.btnRefresh.classList.add("busy");
-    setStatus("正在读取仓库信息…", "");
+    setStatus(I18N.t("loading_repository_info"), "");
     send({ op: "ready" });
   }
 
@@ -1058,6 +1063,7 @@
       if (typeof msg.id !== "number" || msg.id !== s.activeRefreshId) return;
       s.activeRefreshId = -1;
     }
+    if (st.lang) I18N.setLang(st.lang);
     s.loading = false;
     s.sel = st;
     s.fatal = st.fatal || null;
@@ -1076,9 +1082,9 @@
       show(el.resultView, false);
       show(el.formView, true);
       show(el.btnBack, false);
-      el.btnBack.textContent = "返回修改";
+      el.btnBack.textContent = I18N.t("back_edit");
       show(el.btnPush, true);
-      el.btnClose.textContent = "取消";
+      el.btnClose.textContent = I18N.t("cancel");
       const form = st.form || {};
       el.reviewers.value = form.reviewers || "";
       el.cc.value = form.cc || "";
@@ -1129,7 +1135,7 @@
 
     setText(el.repoPath, st.repo || st.projectRoot || "");
     el.repoPath.title = st.projectRoot || "";
-    setText(el.branchPill, st.branch === "HEAD" ? "detached HEAD" : "分支 " + (st.branch || ""));
+    setText(el.branchPill, st.branch === "HEAD" ? "detached HEAD" : I18N.t("branch", { branch: st.branch || "" }));
 
     const commits = st.commits || [];
     s.tip = commits.length ? commits[0].hash : "";
@@ -1162,7 +1168,7 @@
       show(el.formView, true);
       show(el.btnBack, false);
       show(el.btnPush, true);
-      el.btnClose.textContent = "取消";
+      el.btnClose.textContent = I18N.t("cancel");
     }
     const id = ++s.refreshSeq;
     s.activeRefreshId = id;
@@ -1181,7 +1187,7 @@
     s.amending = false;
     s.amendResult = msg;
     if (msg.ok) {
-      toast(msg.message || "已 amend HEAD，Change-Id 已补齐");
+      toast(msg.message || I18N.t("amended_head_change_id_added"));
       // HEAD changed: re-read the commit list so badges and the preview follow.
       refreshState({
         repo: s.sel ? s.sel.repo : "",
@@ -1219,7 +1225,7 @@
   function onPrecheck(msg) {
     if (msg.id !== s.precheckSeq) return;
     s.precheckRunning = false;
-    s.precheck = msg.ok ? msg : { ok: false, error: msg.error || "预检失败", server: { available: false }, commits: [] };
+    s.precheck = msg.ok ? msg : { ok: false, error: msg.error || I18N.t("pre_check_failed"), server: { available: false }, commits: [] };
     renderCommits();
     updatePushEnabled();
     if (s.intercept) refreshIntercept();
@@ -1279,15 +1285,15 @@
     const p = s.precheck;
     const off = !!(s.sel && s.sel.precheckEnabled === false);
     if (off) {
-      label.textContent = "预检：已关闭（跳过服务端查询，设置 › 插件 › Gerrit Push 中可开启）";
+      label.textContent = I18N.t("pre_check_off_server_query_skipped_enable");
     } else if (s.precheckRunning) {
-      label.textContent = "预检：正在查询 Gerrit 服务端状态…";
+      label.textContent = I18N.t("pre_check_querying_gerrit_server_state");
     } else if (!p) {
-      label.textContent = "预检：尚未执行";
+      label.textContent = I18N.t("pre_check_not_run_yet");
     } else if (!p.ok) {
-      label.textContent = "预检失败：" + (p.error || "");
+      label.textContent = I18N.t("pre_check_failed_2", { error: p.error || "" });
     } else if (!p.server || !p.server.available) {
-      label.textContent = "服务端预检不可用：" + ((p.server && p.server.reason) || "未知原因") + "（不影响推送）";
+      label.textContent = I18N.t("server_pre_check_unavailable_push_not_affected", { reason: (p.server && p.server.reason) || I18N.t("unknown_reason") });
     } else {
       const list = p.commits || [];
       // Count only the commits the push would actually carry, so the summary
@@ -1295,24 +1301,24 @@
       const incHashes = new Set((s.mode === "commit" ? (s.sel.commits || []) : includedCommits()).map((c) => c.hash));
       const scoped = list.filter((c) => incHashes.has(c.hash));
       const count = (v) => scoped.filter((c) => c.verdict === v).length;
-      let text = "预检：新建 " + count("new") + " · 更新补丁集 " + count("update");
-      if (count("noop")) text += " · 已是最新 " + count("noop");
-      if (count("abandoned")) text += " · 已废弃 " + count("abandoned");
-      if (count("merged")) text += " · 已合并 " + count("merged") + "（推送自动跳过）";
-      if (count("branch-mismatch")) text += " · 分支不符 " + count("branch-mismatch");
+      let text = I18N.t("pre_check_new_update_patch_set", { new: count("new"), update: count("update") });
+      if (count("noop")) text += I18N.t("up_date_2", { count: count("noop") });
+      if (count("abandoned")) text += I18N.t("abandoned_3", { count: count("abandoned") });
+      if (count("merged")) text += I18N.t("merged_skipped_push", { count: count("merged") });
+      if (count("branch-mismatch")) text += I18N.t("branch_mismatch_2", { count: count("branch-mismatch") });
       label.textContent = text;
       if (count("abandoned") + count("branch-mismatch")) {
         label.className += " warn";
-        label.title = "已废弃＝Gerrit 拒收新补丁集，点击推送进入处理页恢复或换新；已合并＝提交已在目标分支远端历史中，推送时 Gerrit 自动跳过；分支不符＝该 Change-Id 在其它分支有 Change（含 cherry-pick 后在它分支已合并或已废弃）、但目标分支上还没有，推送会在目标分支新建 Change；目标分支上已有同 Change-Id 的 Change 时优先按它判定。";
+        label.title = I18N.t("abandoned_gerrit_rejects_new_patch_sets_click");
       }
     }
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "link-btn";
-    btn.textContent = s.precheckRunning ? "预检中…" : "重新预检";
+    btn.textContent = s.precheckRunning ? I18N.t("checking") : I18N.t("re_check");
     btn.disabled = s.precheckRunning || s.pushing;
     btn.classList.toggle("hidden", off);
-    btn.title = "通过 SSH 查询每个 Change-Id 在 Gerrit 上的状态（需要 process:ssh 权限）";
+    btn.title = I18N.t("query_each_change_id_s_gerrit_status");
     btn.addEventListener("click", sendPrecheck);
     row.appendChild(label);
     row.appendChild(btn);
@@ -1327,7 +1333,9 @@
     titleRow.className = "recover-title-row";
     const title = document.createElement("div");
     title.className = "recover-title";
-    title.textContent = "原 Change #" + change.number + (abandoned ? " 已废弃（Abandoned）" : " 已合并（Merged）");
+    title.textContent = abandoned
+      ? I18N.t("original_change_abandoned", { number: change.number })
+      : I18N.t("original_change_merged", { number: change.number });
     titleRow.appendChild(title);
     if (change.url) {
       const code = document.createElement("code");
@@ -1335,7 +1343,7 @@
       const copy = document.createElement("button");
       copy.type = "button";
       copy.className = "link-btn";
-      copy.textContent = "复制";
+      copy.textContent = I18N.t("copy");
       copy.addEventListener("click", () => copyText(change.url));
       titleRow.appendChild(code);
       titleRow.appendChild(copy);
@@ -1344,9 +1352,9 @@
     const sub = document.createElement("div");
     sub.className = "recover-sub";
     sub.textContent = (abandoned
-      ? "Gerrit 拒收已关闭 Change 的新补丁集。可恢复该 Change 后继续更新，或换新 Change-Id 作为新 Change 提交。"
-      : "修复已进入远端分支，无法再更新补丁集。如仍需提交，请换新 Change-Id 作为新 Change。")
-      + (allowNewId ? "" : "（换新 Change-Id 只重写 HEAD：请把「推送至此」选回最新提交）");
+      ? I18N.t("gerrit_rejects_new_patch_sets_closed_change")
+      : I18N.t("fix_already_remote_branch_so_its_patch"))
+      + (allowNewId ? "" : I18N.t("new_change_id_only_rewrites_head_set"));
     panel.appendChild(sub);
     const actions = document.createElement("div");
     actions.className = "amend-confirm-actions";
@@ -1354,26 +1362,26 @@
       const restore = document.createElement("button");
       restore.type = "button";
       restore.className = "btn primary";
-      restore.textContent = op === "amend-push" ? "恢复 Change 并更新补丁集" : "恢复 Change 并继续推送";
+      restore.textContent = op === "amend-push" ? I18N.t("restore_change_update_patch_set") : I18N.t("restore_change_continue_push");
       restore.disabled = s.pushing;
-      restore.title = "gerrit review --restore 恢复该 Change，确认重新打开后继续推送";
+      restore.title = I18N.t("gerrit_review_restore_restores_change_confirm_it");
       restore.addEventListener("click", () => doRecover("restore", op, paths));
       actions.appendChild(restore);
     }
     const newId = document.createElement("button");
     newId.type = "button";
     newId.className = "btn";
-    newId.textContent = "换新 Change-Id，提交为新 Change";
+    newId.textContent = I18N.t("new_change_id_submit_new_change");
     newId.disabled = s.pushing || !allowNewId;
     newId.title = allowNewId
-      ? "amend 去掉旧 Change-Id，由 commit-msg 钩子生成新值，推送后创建全新 Change"
-      : "换新 Change-Id 只重写 HEAD（最新提交）：请把「推送至此」选回最新提交后再试";
+      ? I18N.t("amend_drops_old_change_id_commit_msg")
+      : I18N.t("new_change_id_only_rewrites_head_latest");
     newId.addEventListener("click", () => doRecover("new-id", op, paths));
     actions.appendChild(newId);
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.className = "btn";
-    cancel.textContent = "取消";
+    cancel.textContent = I18N.t("cancel");
     cancel.addEventListener("click", () => panel.remove());
     actions.appendChild(cancel);
     panel.appendChild(actions);
@@ -1390,7 +1398,7 @@
     const form = collectForm();
     form.recover = mode;
     if (op === "amend-push" && paths) form.amendPaths = paths;
-    setStatus(mode === "restore" ? "正在恢复 Change 并推送…" : "正在换新 Change-Id 并推送…", "");
+    setStatus(mode === "restore" ? I18N.t("restoring_change_pushing") : I18N.t("assigning_new_change_id_pushing"), "");
     send({ op: op, id: s.pushId, form: form });
   }
 
@@ -1398,9 +1406,23 @@
     s.closedChange = msg;
   }
 
-  // The precheck switch lives in Settings › Plugins; the backend pushes its new
-  // value so an open dialog follows without being reopened.
+  // The precheck switch and language setting live in Settings › Plugins; the
+  // backend pushes their new values so an open dialog follows without reopen.
   function onSettingsChanged(msg) {
+    if (msg.lang && msg.lang !== I18N.getLang()) {
+      I18N.setLang(msg.lang);
+      if (s.sel && !s.pushing) {
+        // Re-request the state (including a fatal state) so backend-provided
+        // texts and labels follow the new language.
+        reload();
+        return;
+      }
+      if (s.sel) {
+        // A push is in flight: keep it running and only refresh the labels.
+        renderCommits();
+        updatePushEnabled();
+      }
+    }
     if (!s.sel) return;
     s.sel.precheckEnabled = msg.precheck !== false;
     if (msg.required) s.sel.required = msg.required;
@@ -1422,8 +1444,8 @@
 
   function closedChangeText(c) {
     return closedKind(c) === "abandoned"
-      ? "原 Change #" + c.number + " 已废弃（Abandoned），Gerrit 拒收新补丁集。可恢复该 Change 继续更新，或换新 Change-Id 作为新 Change 提交。"
-      : "原 Change #" + c.number + " 已合并（Merged），修复已进入远端分支，无法再更新补丁集。如仍需提交，请换新 Change-Id 作为新 Change。";
+      ? I18N.t("original_change_abandoned_gerrit_rejects_new_patch_2", { number: c.number })
+      : I18N.t("original_change_merged_fix_already_remote_branch", { number: c.number });
   }
 
   function headIsTip() {
@@ -1470,32 +1492,32 @@
       icon.textContent = "i";
       const body = document.createElement("span");
       body.textContent = precheckAllNoop()
-        ? "预检通过：将推送的提交已是各自 Change 的最新补丁集，Gerrit 会以 no new changes 拒收重复推送，无需推送；有新改动请用「Amend 并更新补丁集」。"
-        : "重新预检通过：将推送的 Change 没有已废弃状态，可点击右下角「推送到 Gerrit」继续推送。";
+        ? I18N.t("pre_check_passed_commits_push_are_already")
+        : I18N.t("re_check_passed_none_changes_push_are");
       note.appendChild(icon);
       note.appendChild(body);
       put(note);
-      el.resultSubtitle.textContent = precheckAllNoop() ? "预检通过：已是最新补丁集，无需推送" : "预检通过，可以推送";
+      el.resultSubtitle.textContent = precheckAllNoop() ? I18N.t("pre_check_passed_already_latest_patch_set") : I18N.t("pre_check_passed_ready_push");
     }
     // Keep the command/output blocks honest about the current verdict: a stale
     // gate reason must not linger after a re-precheck cleared the change.
     if (closed.length) {
-      setText(el.resultCmdLabel, "推送命令（未执行）");
-      setText(el.resultOutputLabel, "原因（未执行 git push）");
-      el.resultOutput.textContent = closedChangeText(closed[0]) + "\n\n本次在执行 git push 之前被拦截，因此没有 Git 输出。";
+      setText(el.resultCmdLabel, I18N.t("push_command_not_run"));
+      setText(el.resultOutputLabel, I18N.t("reason_git_push_not_run"));
+      el.resultOutput.textContent = closedChangeText(closed[0]) + "\n\n" + I18N.t("was_intercepted_before_running_git_push_so");
     } else {
-      setText(el.resultCmdLabel, precheckAllNoop() ? "推送命令（无需执行）" : "推送命令（待执行）");
-      setText(el.resultOutputLabel, "说明");
+      setText(el.resultCmdLabel, precheckAllNoop() ? I18N.t("push_command_not_needed") : I18N.t("push_command_pending"));
+      setText(el.resultOutputLabel, I18N.t("notes"));
       el.resultOutput.textContent = precheckAllNoop()
-        ? "将推送的提交已是最新补丁集，无需执行推送；有新改动请用「Amend 并更新补丁集」。"
-        : "重新预检通过，点击右下角「推送到 Gerrit」即执行上面的推送命令。";
+        ? I18N.t("commits_push_are_already_latest_patch_set_2")
+        : I18N.t("re_check_passed_click_push_gerrit_bottom");
     }
     const firstBlock = el.resultView.querySelector(".result-block");
     const row = precheckRow();
     if (firstBlock) el.resultView.insertBefore(row, firstBlock); else el.resultView.appendChild(row);
     el.resultView.classList.toggle("fail", closed.length > 0);
     el.resultIcon.textContent = closed.length ? "✕" : "✓";
-    el.resultTitle.textContent = closed.length ? "推送已拦截" : "预检通过";
+    el.resultTitle.textContent = closed.length ? I18N.t("push_intercepted") : I18N.t("pre_check_passed");
     show(el.btnPush, true);
     el.btnPush.disabled = false;
     updatePushEnabled();
@@ -1529,37 +1551,37 @@
     show(el.formView, false);
     show(el.resultView, true);
     show(el.btnBack, msg.committed ? !msg.ok : true);
-    el.btnBack.textContent = msg.committed && !msg.ok ? "继续推送" : "返回修改";
+    el.btnBack.textContent = msg.committed && !msg.ok ? I18N.t("continue_push") : I18N.t("back_edit");
     show(el.btnPush, false);
-    el.btnClose.textContent = "关闭";
+    el.btnClose.textContent = I18N.t("close");
     el.resultView.classList.toggle("fail", !msg.ok);
     el.resultIcon.textContent = msg.ok ? "✓" : "✕";
     el.resultTitle.textContent = msg.ok
-      ? (msg.amended ? "Amend 并推送成功" : msg.committed ? "提交并推送成功" : "推送成功")
+      ? (msg.amended ? I18N.t("amended_pushed") : msg.committed ? I18N.t("committed_pushed") : I18N.t("pushed"))
       : (msg.amended
-          ? (msg.committed ? "已 Amend，推送失败" : "Amend 失败")
-          : (msg.committed ? "已提交，推送失败" : s.mode === "commit" ? "提交失败" : "推送失败"));
+          ? (msg.committed ? I18N.t("amended_push_failed") : I18N.t("amend_failed"))
+          : (msg.committed ? I18N.t("committed_push_failed") : s.mode === "commit" ? I18N.t("commit_failed") : I18N.t("push_failed")));
     const duration = formatDuration(msg.durationMs);
     el.resultSubtitle.textContent = msg.ok
-      ? (msg.summary || "推送完成") + (duration ? " · 用时 " + duration : "")
-      : (msg.error || "推送失败");
+      ? (msg.summary || I18N.t("push_complete")) + (duration ? I18N.t("took", { duration: duration }) : "")
+      : (msg.error || I18N.t("push_failed"));
     // No exit code => git push never ran (a gate or validation intercepted):
     // label the planned command as not executed and explain why there is no
     // Git output, instead of leaving two empty shells.
     const executed = msg.exitCode != null;
-    setText(el.resultCmdLabel, executed ? "推送命令" : "推送命令（未执行）");
-    setText(el.resultCommand, msg.command || (executed ? "—" : "（未生成推送命令）"));
+    setText(el.resultCmdLabel, executed ? I18N.t("push_command") : I18N.t("push_command_not_run"));
+    setText(el.resultCommand, msg.command || (executed ? "—" : I18N.t("no_push_command_generated")));
     if (msg.output) {
-      setText(el.resultOutputLabel, "Git 输出");
+      setText(el.resultOutputLabel, I18N.t("git_output"));
       el.resultOutput.textContent = msg.output;
     } else if (executed) {
-      setText(el.resultOutputLabel, "Git 输出");
-      el.resultOutput.textContent = msg.ok ? "（git 没有输出）" : "（没有更多输出）";
+      setText(el.resultOutputLabel, I18N.t("git_output"));
+      el.resultOutput.textContent = msg.ok ? I18N.t("no_output_git") : I18N.t("no_more_output");
     } else {
-      setText(el.resultOutputLabel, "原因（未执行 git push）");
+      setText(el.resultOutputLabel, I18N.t("reason_git_push_not_run"));
       el.resultOutput.textContent =
-        (msg.error || msg.summary || "推送未执行") +
-        "\n\n本次在执行 git push 之前被拦截，因此没有 Git 输出。";
+        (msg.error || msg.summary || I18N.t("push_not_run")) +
+        "\n\n" + I18N.t("was_intercepted_before_running_git_push_so");
     }
     el.resultLinks.innerHTML = "";
     const links = msg.links || [];
@@ -1572,14 +1594,14 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "link-btn";
-      btn.textContent = "复制";
+      btn.textContent = I18N.t("copy");
       btn.addEventListener("click", () => copyText(url));
       row.appendChild(code);
       row.appendChild(btn);
       el.resultLinks.appendChild(row);
     }
     setStatus(
-      msg.ok ? (msg.amended ? "Amend 并推送成功" : msg.committed ? "提交并推送成功" : "推送成功") : (msg.error || "推送失败"),
+      msg.ok ? (msg.amended ? I18N.t("amended_pushed") : msg.committed ? I18N.t("committed_pushed") : I18N.t("pushed")) : (msg.error || I18N.t("push_failed")),
       msg.ok ? "ok" : "error"
     );
     el.resultView.scrollTop = 0;
@@ -1622,9 +1644,9 @@
     show(el.resultView, false);
     show(el.formView, true);
     show(el.btnBack, false);
-    el.btnBack.textContent = "返回修改";
+    el.btnBack.textContent = I18N.t("back_edit");
     show(el.btnPush, true);
-    el.btnClose.textContent = "取消";
+    el.btnClose.textContent = I18N.t("cancel");
     requestPreview();
     updatePushEnabled();
     // A successful push changed server state: re-run the precheck when back

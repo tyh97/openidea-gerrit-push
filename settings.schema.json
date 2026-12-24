@@ -1,23 +1,36 @@
 {
   "properties": {
+    "language": {
+      "type": "string",
+      "title": "Language",
+      "description": "Language of the push window, notifications and status-bar hints at runtime. Auto follows the OpenIDEA UI language (Chinese for zh*, English otherwise). The plugin listing and this settings page follow the OpenIDEA UI language.",
+      "presentation": "segmented",
+      "enum": ["auto", "zh", "en"],
+      "default": "auto",
+      "enumOptions": [
+        { "value": "auto", "label": "Auto (follow OpenIDEA)" },
+        { "value": "zh", "label": "中文" },
+        { "value": "en", "label": "English" }
+      ]
+    },
     "precheck": {
       "type": "boolean",
-      "title": "推送前预检（Dry-run，通过 SSH 查询 Gerrit 状态）",
-      "description": "推送窗口打开后自动查询每个将推送 Change-Id 的服务端状态，逐条标注新建 / 更新补丁集 / 已合并 / 已废弃 / 分支不符；发现已关闭 Change 提前禁用推送并给出恢复 / 换新 Change-Id 一键入口，Amend 并更新补丁集前也做 closed 拦截。关闭后跳过这些服务端查询与拦截、直接推送以加快速度；已关闭 Change 仍会在推送失败后给出处理入口，显式点「恢复 Change 并…」仍会执行恢复。需要可选 process:ssh 权限；拒绝或 SSH 不可用时自动降级为仅本地检查。开关变化会立即同步到已打开的推送窗口。",
+      "title": "Pre-push precheck (Dry-run, query Gerrit status over SSH)",
+      "description": "After the push window opens, automatically queries the server-side status of each Change-Id to be pushed and labels each as new / new patch set / merged / abandoned / branch mismatch; when a closed Change is found, disables pushing in advance and provides one-click options to restore it or use a new Change-Id, and also blocks closed Changes before Amend and update patch set. When off, skips these server queries and blockers and pushes directly for speed; closed Changes still get an action entry after a failed push, and explicitly clicking \"Restore Change and…\" still performs the restore. Requires the optional process:ssh permission; automatically degrades to local-only checks when denied or when SSH is unavailable. Changes to this toggle are synced immediately to open push windows.",
       "default": true
     },
     "requiredReviewFields": {
       "type": "array",
       "presentation": "checkbox-list",
-      "title": "评审必填项",
-      "description": "勾选的字段空着时禁止推送；推送 / 提交并推送 / Amend 并更新补丁集在执行 git 前都会校验并列出缺项。",
+      "title": "Required review fields",
+      "description": "Blocks pushing when any checked field is empty; push / commit and push / Amend and update patch set all validate and list missing fields before running git.",
       "default": [],
       "items": {
         "type": "string",
         "enum": ["reviewers", "cc", "topic", "hashtags"],
         "enumOptions": [
-          { "value": "reviewers", "label": "审核人（r=）" },
-          { "value": "cc", "label": "抄送人（cc=）" },
+          { "value": "reviewers", "label": "Reviewers (r=)" },
+          { "value": "cc", "label": "CCs (cc=)" },
           { "value": "topic", "label": "Topic" },
           { "value": "hashtags", "label": "Hashtags" }
         ]

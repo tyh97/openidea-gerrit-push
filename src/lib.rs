@@ -2,6 +2,8 @@
 //! (`refs/for/<branch>%r=…,cc=…,topic=…`) from a dialog similar to IntelliJ's
 //! Gerrit push window.
 
+#[macro_use]
+mod i18n;
 mod gerrit;
 mod git;
 mod precheck;
@@ -46,7 +48,7 @@ fn plain_item(tooltip: &str) -> StatusItem {
 fn blocked_item(reason: &str) -> StatusItem {
     StatusItem {
         text: "Gerrit ⚠".into(),
-        tooltip: Some(format!("{reason}\n点击打开 Gerrit 推送窗口")),
+        tooltip: Some(t!("click_open_gerrit_push_window_3", reason = reason)),
         command: Some("open-push".into()),
     }
 }
@@ -55,21 +57,28 @@ fn blocked_item(reason: &str) -> StatusItem {
 /// locally (new branch or not fetched), count unknown.
 fn status_item_for(repo: &str, multi_repo: bool, branch: &str, remote: &str, target: &str, ahead: Option<u32>) -> StatusItem {
     let (text, detail) = match ahead {
-        Some(0) => ("Gerrit ✓".to_string(), format!("分支 {branch} 没有领先 {remote}/{target} 的提交")),
-        Some(n) => (
-            format!("Gerrit ⇡ {n}"),
-            format!("分支 {branch} 领先 {remote}/{target} {n} 个提交（含已推送待合入）"),
+        Some(0) => (
+            "Gerrit ✓".to_string(),
+            t!("branch_has_no_commits_ahead", branch = branch, remote = remote, target = target),
         ),
+        Some(n) => {
+            let detail = if n == 1 {
+                t!("status_branch_ahead_one", branch = branch, remote = remote, target = target, p0 = n)
+            } else {
+                t!("status_branch_ahead_many", branch = branch, remote = remote, target = target, p0 = n)
+            };
+            (format!("Gerrit ⇡ {n}"), detail)
+        }
         None => (
             "Gerrit ⇡ ?".to_string(),
-            format!("远端分支 {remote}/{target} 本地不存在（新分支或未 fetch），无法统计提交数"),
+            t!("remote_branch_does_not_exist_locally_new_branch", remote = remote, target = target),
         ),
     };
     let mut tooltip = detail;
     if multi_repo {
-        tooltip.push_str(&format!("\n仓库：{repo}（仅统计默认仓库，可在推送窗口切换）"));
+        tooltip.push_str(&t!("repository_only_default_repository_counted_switch_it_push", repo = repo));
     }
-    tooltip.push_str("\n点击打开 Gerrit 推送窗口");
+    tooltip.push_str(&t!("click_open_gerrit_push_window_2"));
     StatusItem { text, tooltip: Some(tooltip), command: Some("open-push".into()) }
 }
 
@@ -99,6 +108,8 @@ struct FormDefaults {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct State {
+    /// UI language of the dialog page (`zh` or `en`).
+    lang: String,
     fatal: Option<String>,
     project_root: String,
     repos: Vec<String>,
@@ -378,7 +389,8 @@ impl GerritPush {
             ),
         );
         let Some(project) = project else {
-            return ComputedStatus { item: plain_item("打开项目后显示未推送提交数；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
+            let item = plain_item(&t!("shows_unpushed_commit_count_after_project_opens_click"));
+            return ComputedStatus { item, ahead: None, blocked: false };
         };
         // update_status_item borrows the 60 s call budget with a task it drops
         // at once, so here we only do local reads on host-cached data.
@@ -388,7 +400,8 @@ impl GerritPush {
         let root = project.root().unwrap_or_default();
         let repos = status_repos(&project, &root);
         let Some(repo) = self.status_repo(&repos) else {
-            return ComputedStatus { item: plain_item("未在当前项目中找到 Git 仓库；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
+            let item = plain_item(&t!("no_git_repository_was_found_current_project_click"));
+            return ComputedStatus { item, ahead: None, blocked: false };
         };
         // vcs_repository_at answers branch/upstream/ahead with one in-process
         // gix call. Its remotes are fetch URLs only (no pushurl), so keep
@@ -396,7 +409,8 @@ impl GerritPush {
         let info = project.vcs_repository_at(&repo).ok().flatten();
         let remotes = git::remotes(&repo).unwrap_or_default();
         if remotes.is_empty() {
-            return ComputedStatus { item: plain_item("该仓库没有配置 Git 远端；点击打开 Gerrit 推送窗口"), ahead: None, blocked: false };
+            let item = plain_item(&t!("repository_has_no_git_remote_click_open_gerrit"));
+            return ComputedStatus { item, ahead: None, blocked: false };
         }
         let prefs = self.prefs();
         let remote = choose_remote(&remotes, "", &prefs.last_remote);
@@ -460,7 +474,7 @@ impl GerritPush {
                 STATUS_ITEM,
                 &StatusItem {
                     text: "Gerrit".into(),
-                    tooltip: Some("点击打开 Gerrit 推送窗口".into()),
+                    tooltip: Some(t!("click_open_gerrit_push_window")),
                     command: Some("open-push".into()),
                 },
             );
@@ -483,7 +497,7 @@ impl GerritPush {
         // instance ("events: timed out after 5s"). begin_task grants this call
         // the 60 s background budget; drop it at once so no task/progress bar
         // stays in the status bar.
-        let task = host::begin_task("Gerrit 状态刷新", false);
+        let task = host::begin_task(&t!("gerrit_status_refresh"), false);
         drop(task);
         let started = now_ms();
         self.refresh_status(ctx.project(), true);
@@ -521,13 +535,13 @@ impl GerritPush {
         let repo = roots.first().cloned().unwrap_or_else(|| repo_hint.to_string());
         let mut warnings: Vec<String> = Vec::new();
         if roots.len() > 1 {
-            warnings.push(format!("提交窗口的改动来自 {} 个仓库，本插件一次只支持提交并推送一个仓库。", roots.len()));
+            warnings.push(t!("commit_window_s_changes_come_repositories_plugin_can", p0 = roots.len()));
         }
         if draft.changes.iter().any(|c| c.truncated) {
-            warnings.push("有文件的改动摘要超过 1 MiB 上限，无法一步提交并推送，请改用原生提交后再推送 Gerrit。".into());
+            warnings.push(t!("file_s_change_summary_exceeds_1_mib_limit"));
         }
         if draft.message.trim().is_empty() && !draft.amend {
-            warnings.push("提交信息为空：请先在提交窗口填写提交信息。".into());
+            warnings.push(t!("commit_message_empty_fill_it_commit_window_first"));
         }
         let changes = draft
             .changes
@@ -565,16 +579,17 @@ impl GerritPush {
             wip: if prefs.wip.trim().is_empty() { "default".into() } else { prefs.wip.clone() },
         };
         let mut state = State { form, ..Default::default() };
+        state.lang = i18n::web_lang().into();
         state.precheck_enabled = host::setting_bool("precheck").unwrap_or(true);
         state.required = self.required_fields();
         let Some(project) = ctx.project() else {
-            state.fatal = Some("没有打开的项目，无法读取 Git 仓库。".into());
+            state.fatal = Some(t!("no_project_open_so_git_repositories_cannot_be"));
             return state;
         };
         state.project_root = project.root().unwrap_or_default();
         state.repos = discover_repos(&project, &state.project_root);
         if state.repos.is_empty() {
-            state.fatal = Some("未在当前项目中找到 Git 仓库。请确认项目已打开且处于受信任模式。".into());
+            state.fatal = Some(t!("no_git_repository_was_found_current_project_make"));
             return state;
         }
         let pending_match = self
@@ -605,12 +620,12 @@ impl GerritPush {
         match git::remotes(&repo) {
             Ok(remotes) => state.remotes = remotes,
             Err(e) => {
-                state.fatal = Some(format!("读取 Git 远端失败：{e}"));
+                state.fatal = Some(t!("failed_read_git_remotes", e = e));
                 return state;
             }
         }
         if state.remotes.is_empty() {
-            state.fatal = Some("该仓库没有配置 Git 远端（remote），无法推送。请先执行 git remote add origin <gerrit-url>。".into());
+            state.fatal = Some(t!("repository_has_no_git_remote_configured_so_it"));
             return state;
         }
         state.remote = choose_remote(&state.remotes, remote_override, &prefs.last_remote);
@@ -619,7 +634,7 @@ impl GerritPush {
             Ok(head) => state.head = head,
             Err(_) => {
                 if self.pending.is_none() {
-                    state.fatal = Some("当前分支还没有任何提交，暂无可推送的内容。".into());
+                    state.fatal = Some(t!("current_branch_has_no_commits_yet_there_nothing"));
                     return state;
                 }
             }
@@ -646,10 +661,7 @@ impl GerritPush {
         state.pending = self.pending_view(&repo);
         if let Some(pending) = &mut state.pending {
             if !state.repos.iter().any(|r| same_root(r, &pending.repo)) {
-                let warning = format!(
-                    "提交窗口的仓库 `{}` 不在当前项目已识别的仓库中，无法一步提交并推送。",
-                    pending.repo
-                );
+                let warning = t!("commit_window_s_repository_not_one_repositories_found", p0 = pending.repo);
                 pending.warning = Some(match pending.warning.take() {
                     Some(rest) => format!("{rest} {warning}"),
                     None => warning,
@@ -790,22 +802,22 @@ impl GerritPush {
         let repo = normalize_root(&form.repo);
         let remote = form.remote.trim().to_string();
         if repo.is_empty() {
-            return failed_result(req.id, "请选择仓库".into(), String::new(), None, None, started);
+            return failed_result(req.id, t!("select_repository"), String::new(), None, None, started);
         }
         if remote.is_empty() {
-            return failed_result(req.id, "请选择远端".into(), String::new(), None, None, started);
+            return failed_result(req.id, t!("select_remote"), String::new(), None, None, started);
         }
         if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
-            return failed_result(req.id, "远端名称无效".into(), String::new(), None, None, started);
+            return failed_result(req.id, t!("invalid_remote_name"), String::new(), None, None, started);
         }
         let Some(project) = ctx.project() else {
-            return failed_result(req.id, "没有打开的项目".into(), String::new(), None, None, started);
+            return failed_result(req.id, t!("no_project_open"), String::new(), None, None, started);
         };
         let repos = discover_repos(&project, &project.root().unwrap_or_default());
         if !repos.iter().any(|r| same_root(r, &repo)) {
             return failed_result(
                 req.id,
-                "所选仓库不在当前项目中，已拒绝执行。".into(),
+                t!("selected_repository_not_current_project_operation_was_refused"),
                 String::new(),
                 None,
                 None,
@@ -814,7 +826,7 @@ impl GerritPush {
         }
         let remotes = git::remotes(&repo).unwrap_or_default();
         if !remotes.iter().any(|r| r.name == remote) {
-            return failed_result(req.id, format!("远端 `{remote}` 不存在"), String::new(), None, None, started);
+            return failed_result(req.id, t!("remote_does_not_exist", remote = remote), String::new(), None, None, started);
         }
         if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
             return failed_result(req.id, reason, String::new(), None, None, started);
@@ -824,7 +836,7 @@ impl GerritPush {
             if git::is_ancestor(&repo, tip_hash, "HEAD") == Some(false) {
                 return failed_result(
                     req.id,
-                    "所选提交不在当前分支的历史中，已拒绝推送。请刷新后重新选择。".into(),
+                    t!("selected_commit_not_current_branch_s_history_push"),
                     String::new(),
                     None,
                     None,
@@ -834,7 +846,7 @@ impl GerritPush {
         }
         let recover = form.recover.as_deref().unwrap_or("").trim().to_string();
         if !matches!(recover.as_str(), "" | "restore" | "new-id") {
-            return failed_result(req.id, format!("未知的恢复方式 `{recover}`"), String::new(), None, None, started);
+            return failed_result(req.id, t!("unknown_recovery_mode", recover = recover), String::new(), None, None, started);
         }
         // new-id recovery: rewrite HEAD's Change-Id first (message only), then
         // push it as a brand-new change. Only HEAD can be rewritten this way.
@@ -842,21 +854,37 @@ impl GerritPush {
         if recover == "new-id" {
             let head = match git::head_commit(&repo) {
                 Ok(h) => h,
-                Err(_) => return failed_result(req.id, "仓库还没有任何提交，无法 amend。".into(), String::new(), None, None, started),
+                Err(_) => {
+                    return failed_result(
+                        req.id,
+                        t!("repository_has_no_commits_yet_cannot_amend"),
+                        String::new(),
+                        None,
+                        None,
+                        started,
+                    );
+                }
             };
             if let Some(t) = &tip {
                 if !t.eq_ignore_ascii_case(&head) {
-                    return failed_result(req.id, "换新 Change-Id 只重写 HEAD（最新提交）：请把「推送至此」选回最新提交后再试。".into(), String::new(), None, None, started);
+                    return failed_result(
+                        req.id,
+                        t!("new_change_id_can_only_rewrite_head_latest"),
+                        String::new(),
+                        None,
+                        None,
+                        started,
+                    );
                 }
             }
-            let task = host::begin_task("换新 Change-Id", true);
-            task.report(0, Some(2), Some("正在重写 HEAD 的 Change-Id…"));
+            let task = host::begin_task(&t!("new_change_id"), true);
+            task.report(0, Some(2), Some(&t!("rewriting_head_s_change_id")));
             let mut progress = |m: &str| {
                 task.report(1, Some(2), Some(m));
                 !task.is_cancelled()
             };
             let rewritten = git::amend_new_change_id(&repo, None, &mut progress);
-            task.report(2, Some(2), Some("完成"));
+            task.report(2, Some(2), Some(&t!("done")));
             drop(task);
             match rewritten {
                 Ok(o) => {
@@ -866,7 +894,7 @@ impl GerritPush {
                         let old_short: String = o.old_hash.chars().take(7).collect();
                         return failed_result(
                             req.id,
-                            format!("已 Amend（{old_short} → {}），但钩子没有生成新的 Change-Id，未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本，且未设置 gerrit.createChangeId=false。", o.short_hash),
+                            t!("amended_but_hook_did_not_generate_new_change_2", old_short = old_short, p0 = o.short_hash),
                             String::new(),
                             None,
                             None,
@@ -892,25 +920,32 @@ impl GerritPush {
             };
             let cid = git::message_of(&repo, &source_hash).and_then(|m| git::change_id_of(&m));
             let Some(cid) = cid else {
-                return failed_result(req.id, "所选提交没有 Change-Id，无法定位要恢复的 Change。".into(), String::new(), None, None, started);
+                return failed_result(
+                    req.id,
+                    t!("selected_commit_has_no_change_id_change_restore"),
+                    String::new(),
+                    None,
+                    None,
+                    started,
+                );
             };
             let url = remote_url_of(&remotes, &remote);
-            let task = host::begin_task("恢复 Gerrit Change", true);
-            task.report(0, Some(2), Some("正在查询并恢复 Change…"));
+            let task = host::begin_task(&t!("restore_gerrit_change"), true);
+            task.report(0, Some(2), Some(&t!("querying_restoring_change")));
             let result = match precheck::query_changes(&url, std::slice::from_ref(&cid), &mut |_| true) {
                 Ok(list) => match precheck::find_for_target(&list, &cid, &built.branch) {
                     Some(c) if c.status == "ABANDONED" => precheck::restore_change(&url, c.number, c.patch_set)
                         .and_then(|_| precheck::query_changes(&url, std::slice::from_ref(&cid), &mut |_| true))
                         .and_then(|list| match precheck::find_for_target(&list, &cid, &built.branch) {
                             Some(c) if c.status == "NEW" => Ok(Some(c.clone())),
-                            other => Err(format!("恢复命令已执行，但 Change 状态仍为 {}，请到 Gerrit 网页确认。", other.map(|x| x.status.clone()).unwrap_or_else(|| "未知".into()))),
+                            other => Err(t!("restore_command_ran_but_change_status_still_check", p0 = other.map(|x| x.status.clone()).unwrap_or_else(|| t!("unknown")))),
                         }),
-                    Some(c) if c.status == "MERGED" => Err(format!("Change #{} 已合并，无法恢复；如仍需提交请换新 Change-Id。", c.number)),
+                    Some(c) if c.status == "MERGED" => Err(t!("change_merged_cannot_be_restored_submit_it_again", p0 = c.number)),
                     _ => Ok(None),
                 },
-                Err(e) => Err(format!("无法连接 Gerrit 服务端：{e}")),
+                Err(e) => Err(t!("cannot_connect_gerrit_server", e = e)),
             };
-            task.report(2, Some(2), Some("完成"));
+            task.report(2, Some(2), Some(&t!("done")));
             drop(task);
             let restored_change = match result {
                 Err(e) => return failed_result(req.id, e, String::new(), None, None, started),
@@ -927,7 +962,7 @@ impl GerritPush {
                         id: req.id,
                         ok: true,
                         error: None,
-                        summary: format!("Change #{} 已恢复并处于评审中；本地提交已是其当前补丁集，无需推送。如有新改动请用「Amend 并更新补丁集」。", c.number),
+                        summary: t!("change_was_restored_back_review_local_commit_already", p0 = c.number),
                         output: String::new(),
                         links: if c.url.is_empty() { Vec::new() } else { vec![c.url.clone()] },
                         command: gerrit::command_preview(&remote, &source_hash, &built.destination),
@@ -947,9 +982,9 @@ impl GerritPush {
         let command = gerrit::command_preview(&remote, &source, &built.destination);
         let destination = Some(built.destination.clone());
         let task = host::begin_task("Gerrit Push", false);
-        task.report(0, Some(1), Some("正在推送到 Gerrit…"));
+        task.report(0, Some(1), Some(&t!("pushing_gerrit")));
         let outcome = git::push(&repo, &remote, &spec);
-        task.report(1, Some(1), Some("推送完成"));
+        task.report(1, Some(1), Some(&t!("push_finished")));
         drop(task);
         self.save_prefs_from_form(form);
         self.update_status_item(ctx);
@@ -964,14 +999,14 @@ impl GerritPush {
                 }
                 let summary = if ok {
                     if new_id_hash.is_some() {
-                        "已换新 Change-Id 并推送，作为新 Change 提交".to_string()
+                        t!("rewrote_change_id_pushed_new_change")
                     } else if links.is_empty() {
-                        "推送完成".to_string()
+                        t!("push_finished")
                     } else {
-                        format!("推送成功，已创建/更新 {} 个 Change", links.len())
+                        t!("pushed_successfully_created_updated_change_s", p0 = links.len())
                     }
                 } else {
-                    error.clone().unwrap_or_else(|| "推送失败".to_string())
+                    error.clone().unwrap_or_else(|| t!("push_failed"))
                 };
                 PushResult {
                     op: "push-result",
@@ -992,7 +1027,7 @@ impl GerritPush {
                 }
             }
             Err(e) => {
-                let message = format!("执行 git push 失败：{e}");
+                let message = t!("failed_run_git_push", e = e);
                 failed_result(req.id, message, command, destination, Some(spec), started)
             }
         }
@@ -1031,30 +1066,30 @@ impl GerritPush {
         let repo = normalize_root(&form.repo);
         let remote = form.remote.trim().to_string();
         if repo.is_empty() {
-            return fail("请选择仓库".into());
+            return fail(t!("select_repository"));
         }
         if remote.is_empty() {
-            return fail("请选择远端".into());
+            return fail(t!("select_remote"));
         }
         if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
-            return fail("远端名称无效".into());
+            return fail(t!("invalid_remote_name"));
         }
         let Some(project) = ctx.project() else {
-            return fail("没有打开的项目".into());
+            return fail(t!("no_project_open"));
         };
         let repos = discover_repos(&project, &project.root().unwrap_or_default());
         if !repos.iter().any(|r| same_root(r, &repo)) {
-            return fail("所选仓库不在当前项目中，已拒绝执行。".into());
+            return fail(t!("selected_repository_not_current_project_operation_was_refused"));
         }
         let remotes = git::remotes(&repo).unwrap_or_default();
         if !remotes.iter().any(|r| r.name == remote) {
-            return fail(format!("远端 `{remote}` 不存在"));
+            return fail(t!("remote_does_not_exist", remote = remote));
         }
         if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
             return fail(reason);
         }
         let Some(draft) = self.pending.clone() else {
-            return fail("当前没有待提交的改动：请关闭本窗口，从提交窗口消息上方的「提交并推送 Gerrit…」按钮重新打开。".into());
+            return fail(t!("there_are_no_pending_changes_commit_close_window"));
         };
         // The host answers `pending-commit` only for a message of the window that
         // holds the commit (commit.wit): a message from this dialog may get
@@ -1067,7 +1102,7 @@ impl GerritPush {
                     || current.amend != draft.amend
                 {
                     return fail(
-                        "提交窗口中的改动或提交信息已发生变化，请关闭本窗口后重新执行「提交并推送 Gerrit…」。".into(),
+                        t!("changes_commit_message_commit_window_have_changed_close"),
                     );
                 }
             }
@@ -1076,8 +1111,7 @@ impl GerritPush {
                     if let Ok(head) = git::head_commit(&repo) {
                         if !head.eq_ignore_ascii_case(&expected) {
                             return fail(
-                                "仓库在这个窗口打开后出现了新的提交，提交窗口中的改动可能已经过期；请关闭本窗口后重新执行「提交并推送 Gerrit…」。"
-                                    .into(),
+                                t!("repository_received_new_commits_after_window_opened_so"),
                             );
                         }
                     }
@@ -1092,18 +1126,18 @@ impl GerritPush {
             }
         }
         if change_repos.len() > 1 {
-            return fail("提交窗口的改动来自多个仓库，本插件一次只支持单仓库提交并推送。".into());
+            return fail(t!("commit_window_s_changes_come_several_repositories_plugin"));
         }
         if let Some(root) = change_repos.first() {
             if !same_root(root, &repo) {
-                return fail(format!("提交窗口的仓库（{root}）与当前选择的仓库不一致，请重新打开窗口。"));
+                return fail(t!("commit_window_s_repository_does_not_match_selected", root = root));
             }
         }
         if draft.changes.is_empty() && !draft.amend {
-            return fail("提交窗口中没有已勾选的改动。".into());
+            return fail(t!("no_changes_are_checked_commit_window"));
         }
         if draft.message.trim().is_empty() && !draft.amend {
-            return fail("提交信息为空：请先在提交窗口填写提交信息。".into());
+            return fail(t!("commit_message_empty_fill_it_commit_window_first"));
         }
 
         let destination = Some(built.destination.clone());
@@ -1114,7 +1148,7 @@ impl GerritPush {
         // One unit per staged file, plus the commit and the push, so the progress
         // bar never reads e.g. "5/3" on a many-file commit.
         let units = draft.changes.len() as u32 + 2;
-        task.report(0, Some(units), Some("正在提交…"));
+        task.report(0, Some(units), Some(&t!("committing")));
         // `report` renews the host's 60 s budget (events.wit); the hook keeps a
         // commit of many files, or a slow Git hook, from being cut off midway.
         let mut progress = |done: u32, message: &str| -> bool {
@@ -1124,7 +1158,7 @@ impl GerritPush {
         let outcome = match git::commit_draft(&repo, &draft, &mut progress) {
             Ok(outcome) => outcome,
             Err(failure) => {
-                task.report(0, Some(units), Some("提交失败"));
+                task.report(0, Some(units), Some(&t!("commit_failed")));
                 drop(task);
                 return PushResult {
                     op: "push-result",
@@ -1148,9 +1182,13 @@ impl GerritPush {
         // The commit exists now: this dialog is no longer a commit-and-push one.
         self.pending = None;
         self.pending_head = None;
-        task.report(draft.changes.len() as u32 + 1, Some(units), Some("提交完成，正在推送到 Gerrit…"));
+        task.report(
+            draft.changes.len() as u32 + 1,
+            Some(units),
+            Some(&t!("committed_pushing_gerrit")),
+        );
         let pushed = git::push(&repo, &remote, &spec);
-        task.report(units, Some(units), Some("完成"));
+        task.report(units, Some(units), Some(&t!("done")));
         drop(task);
         self.save_prefs_from_form(form);
         self.update_status_item(ctx);
@@ -1181,12 +1219,12 @@ impl GerritPush {
                 }
                 let summary = if ok {
                     if links.is_empty() {
-                        format!("已提交 {short} 并推送到 Gerrit")
+                        t!("committed_pushed_gerrit", short = short)
                     } else {
-                        format!("已提交 {short}，推送成功，已创建/更新 {} 个 Change", links.len())
+                        t!("committed_pushed_successfully_created_updated_change_s", short = short, p0 = links.len())
                     }
                 } else {
-                    format!("已提交 {short}，但推送失败：{}", error.clone().unwrap_or_default())
+                    t!("committed_but_push_failed", short = short, p0 = error.clone().unwrap_or_default())
                 };
                 PushResult {
                     op: "push-result",
@@ -1207,7 +1245,7 @@ impl GerritPush {
                 }
             }
             Err(e) => {
-                let message = format!("已提交 {short}，但执行 git push 失败：{e}");
+                let message = t!("committed_but_running_git_push_failed", short = short, e = e);
                 PushResult {
                     op: "push-result",
                     id: req.id,
@@ -1234,14 +1272,14 @@ impl GerritPush {
     fn amend_head_response(&mut self, id: u64, repo: &str, ctx: &Invocation) -> serde_json::Value {
         let fail = |message: String| serde_json::json!({ "op": "amend-result", "id": id, "ok": false, "message": message });
         if repo.is_empty() {
-            return fail("请选择仓库".into());
+            return fail(t!("select_repository"));
         }
         let Some(project) = ctx.project() else {
-            return fail("没有打开的项目".into());
+            return fail(t!("no_project_open"));
         };
         let repos = discover_repos(&project, &project.root().unwrap_or_default());
         if !repos.iter().any(|r| same_root(r, repo)) {
-            return fail("所选仓库不在当前项目中，已拒绝执行。".into());
+            return fail(t!("selected_repository_not_current_project_operation_was_refused"));
         }
         let task = host::begin_task("Amend HEAD (Change-Id)", true);
         let mut progress = |message: &str| -> bool {
@@ -1249,7 +1287,7 @@ impl GerritPush {
             !task.is_cancelled()
         };
         let result = git::amend_head_change_id(repo, &mut progress);
-        task.report(2, Some(2), Some("完成"));
+        task.report(2, Some(2), Some(&t!("done")));
         drop(task);
         if result.ok {
             // The plugin moved HEAD itself: keep the commit-window guard in
@@ -1308,44 +1346,44 @@ impl GerritPush {
         let repo = normalize_root(&form.repo);
         let remote = form.remote.trim().to_string();
         if repo.is_empty() {
-            return fail("请选择仓库".into());
+            return fail(t!("select_repository"));
         }
         if remote.is_empty() {
-            return fail("请选择远端".into());
+            return fail(t!("select_remote"));
         }
         if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
-            return fail("远端名称无效".into());
+            return fail(t!("invalid_remote_name"));
         }
         let Some(project) = ctx.project() else {
-            return fail("没有打开的项目".into());
+            return fail(t!("no_project_open"));
         };
         let repos = discover_repos(&project, &project.root().unwrap_or_default());
         if !repos.iter().any(|r| same_root(r, &repo)) {
-            return fail("所选仓库不在当前项目中，已拒绝执行。".into());
+            return fail(t!("selected_repository_not_current_project_operation_was_refused"));
         }
         let remotes = git::remotes(&repo).unwrap_or_default();
         if !remotes.iter().any(|r| r.name == remote) {
-            return fail(format!("远端 `{remote}` 不存在"));
+            return fail(t!("remote_does_not_exist", remote = remote));
         }
         if let Some(reason) = gerrit::not_gerrit_reason(&remote, &remote_url_of(&remotes, &remote)) {
             return fail(reason);
         }
         let head = match git::head_commit(&repo) {
             Ok(h) => h,
-            Err(_) => return fail("仓库还没有任何提交，无法 amend。".into()),
+            Err(_) => return fail(t!("repository_has_no_commits_yet_cannot_amend")),
         };
         // Amending rewrites HEAD, so pushing an older selected tip would carry
         // commits the user did not agree to send; only HEAD itself is allowed.
         match gerrit::parse_tip(form.tip.as_deref()) {
             Ok(Some(tip)) if !tip.eq_ignore_ascii_case(&head) => {
-                return fail("Amend 并更新补丁集只推送 HEAD（最新提交）：请把「推送至此」选回最新提交后再试。".into());
+                return fail(t!("amend_update_patch_set_pushes_only_head_latest"));
             }
             Ok(_) => {}
             Err(e) => return fail(e),
         }
         let recover = form.recover.as_deref().unwrap_or("").trim().to_string();
         if !matches!(recover.as_str(), "" | "restore" | "new-id") {
-            return fail(format!("未知的恢复方式 `{recover}`"));
+            return fail(t!("unknown_recovery_mode", recover = recover));
         }
         let new_id_flow = recover == "new-id";
         let remote_url = remote_url_of(&remotes, &remote);
@@ -1383,11 +1421,14 @@ impl GerritPush {
             match &head_change_id {
                 None => {
                     if recover == "restore" {
-                        return gate_fail("HEAD 没有 Change-Id，无法定位要恢复的 Change。".into(), None);
+                        return gate_fail(
+                            t!("head_has_no_change_id_change_restore_cannot"),
+                            None,
+                        );
                     }
                 }
                 Some(cid) => {
-                    let gate_task = host::begin_task("Gerrit 预检", true);
+                    let gate_task = host::begin_task(&t!("gerrit_precheck"), true);
                     let mut gp = |m: &str| {
                         gate_task.report(0, Some(1), Some(m));
                         !gate_task.is_cancelled()
@@ -1399,31 +1440,39 @@ impl GerritPush {
                             if let Some(c) = precheck::find_for_target(&list, cid, &built.branch) {
                                 if c.status == "MERGED" {
                                     return gate_fail(
-                                        format!("原 Change #{} 已合并（Merged），修复已进入远端分支，无法再更新补丁集。如仍需提交，请换新 Change-Id 作为新 Change。", c.number),
+                                        t!("original_change_merged_fix_already_remote_branch_so", p0 = c.number),
                                         Some(c),
                                     );
                                 }
                                 if c.status == "ABANDONED" {
                                     if recover == "restore" {
-                                        let task = host::begin_task("恢复 Gerrit Change", true);
-                                        task.report(0, Some(2), Some("正在恢复已废弃的 Change…"));
+                                        let task = host::begin_task(&t!("restore_gerrit_change"), true);
+                                        task.report(0, Some(2), Some(&t!("restoring_abandoned_change")));
                                         let confirm = precheck::restore_change(&remote_url, c.number, c.patch_set).and_then(|_| {
                                             precheck::query_changes(&remote_url, std::slice::from_ref(cid), &mut |_| true)
                                         });
-                                        task.report(2, Some(2), Some("完成"));
+                                        task.report(2, Some(2), Some(&t!("done")));
                                         drop(task);
                                         match confirm {
                                             Ok(list)
                                                 if precheck::find_for_target(&list, cid, &built.branch).map(|x| x.status.as_str()) == Some("NEW") => {}
                                             Ok(list) => {
                                                 let st = precheck::find_for_target(&list, cid, &built.branch).map(|x| x.status.clone()).unwrap_or_default();
-                                                return gate_fail(format!("恢复命令已执行，但 Change #{} 状态仍为 {st}，请到 Gerrit 网页确认后再试。", c.number), None);
+                                                return gate_fail(
+                                                    t!("restore_command_ran_but_status_change_still_check", p0 = c.number, st = st),
+                                                    None,
+                                                );
                                             }
-                                            Err(e) => return gate_fail(format!("恢复 Change #{} 失败：{e}", c.number), None),
+                                            Err(e) => {
+                                                return gate_fail(
+                                                    t!("failed_restore_change", p0 = c.number, e = e),
+                                                    None,
+                                                );
+                                            }
                                         }
                                     } else {
                                         return gate_fail(
-                                            format!("原 Change #{} 已废弃（Abandoned），Gerrit 拒收新补丁集。可恢复该 Change 继续更新，或换新 Change-Id 作为新 Change 提交。", c.number),
+                                            t!("original_change_abandoned_gerrit_rejects_new_patch_sets", p0 = c.number),
                                             Some(c),
                                         );
                                     }
@@ -1432,7 +1481,10 @@ impl GerritPush {
                         }
                         Err(reason) => {
                             if recover == "restore" {
-                                return gate_fail(format!("无法连接 Gerrit 服务端，恢复失败：{reason}"), None);
+                                return gate_fail(
+                                    t!("cannot_connect_gerrit_server_restore_failed", reason = reason),
+                                    None,
+                                );
                             }
                         }
                     }
@@ -1443,7 +1495,7 @@ impl GerritPush {
         let spec = gerrit::refspec("HEAD", &built.destination);
         let command = gerrit::command_preview(&remote, "HEAD", &built.destination);
         let task = host::begin_task("Amend & Push to Gerrit", true);
-        task.report(0, Some(4), Some("正在检查工作区…"));
+        task.report(0, Some(4), Some(&t!("checking_working_tree")));
         // `report` renews the host's 60 s budget; a cancel stops before the
         // amend exists, so nothing half-committed is left behind.
         let mut progress = |message: &str| -> bool {
@@ -1469,7 +1521,7 @@ impl GerritPush {
         let outcome = match amend_result {
             Ok(outcome) => outcome,
             Err(failure) => {
-                task.report(0, Some(4), Some("Amend 失败"));
+                task.report(0, Some(4), Some(&t!("amend_failed")));
                 drop(task);
                 return PushResult {
                     op: "push-result",
@@ -1509,13 +1561,13 @@ impl GerritPush {
         if !outcome.change_id_preserved {
             // The amend exists but pushing it would open a different Change:
             // stop here and tell the user exactly what happened.
-            task.report(4, Some(4), Some("Change-Id 丢失，未推送"));
+            task.report(4, Some(4), Some(&t!("change_id_lost_not_pushed")));
             drop(task);
             self.update_status_item(ctx);
             let message = if new_id_flow {
-                format!("已 Amend（{old_short} → {short}），但钩子没有生成新的 Change-Id（或未变化），未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本，且未设置 gerrit.createChangeId=false。")
+                t!("amended_but_hook_did_not_generate_new_change", old_short = old_short, short = short)
             } else {
-                format!("已 Amend（{old_short} → {short}），但提交信息的 Change-Id 丢失或变化，未执行推送：请确认 commit-msg 钩子是 Gerrit 官方版本。可返回修改后重新推送。")
+                t!("amended_but_change_id_commit_message_was_lost", old_short = old_short, short = short)
             };
             return PushResult {
                 op: "push-result",
@@ -1535,9 +1587,9 @@ impl GerritPush {
                 amended: true,
             };
         }
-        task.report(2, Some(4), Some("Amend 完成，正在推送到 Gerrit…"));
+        task.report(2, Some(4), Some(&t!("amend_done_pushing_gerrit")));
         let pushed = git::push(&repo, &remote, &spec);
-        task.report(4, Some(4), Some("完成"));
+        task.report(4, Some(4), Some(&t!("done")));
         drop(task);
         self.save_prefs_from_form(form);
         self.update_status_item(ctx);
@@ -1559,14 +1611,14 @@ impl GerritPush {
                 }
                 let summary = if ok {
                     if new_id_flow {
-                        format!("已换新 Change-Id，Amend {short}（并入 {} 个文件）并推送成功，作为新 Change 提交", outcome.file_count)
+                        t!("rewrote_change_id_amended_file_s_folded_pushed", short = short, p0 = outcome.file_count)
                     } else if links.is_empty() {
-                        format!("已 Amend {short}（并入 {} 个文件）并推送到 Gerrit", outcome.file_count)
+                        t!("amended_file_s_folded_pushed_gerrit", short = short, p0 = outcome.file_count)
                     } else {
-                        format!("已 Amend {short}（并入 {} 个文件），推送成功，已更新 {} 个 Change", outcome.file_count, links.len())
+                        t!("amended_file_s_folded_pushed_successfully_updated_change", short = short, p0 = outcome.file_count, p1 = links.len())
                     }
                 } else {
-                    format!("已 Amend {short}，但推送失败：{}", error.clone().unwrap_or_default())
+                    t!("amended_but_push_failed", short = short, p0 = error.clone().unwrap_or_default())
                 };
                 PushResult {
                     op: "push-result",
@@ -1587,7 +1639,7 @@ impl GerritPush {
                 }
             }
             Err(e) => {
-                let message = format!("已 Amend {short}，但执行 git push 失败：{e}");
+                let message = t!("amended_but_running_git_push_failed", short = short, e = e);
                 PushResult {
                     op: "push-result",
                     id: req.id,
@@ -1619,13 +1671,13 @@ impl GerritPush {
         if !self.precheck_enabled() {
             return serde_json::json!({
                 "op": "precheck-result", "id": req.id, "ok": true,
-                "server": { "available": false, "reason": "预检已在评审设置中关闭" },
+                "server": { "available": false, "reason": t!("precheck_turned_off_review_settings") },
                 "commits": [],
             });
         }
         // The git reads below spawn children before the SSH query; give the whole
         // call the background budget so a slow host spawn cannot trap at 5 s.
-        let task = host::begin_task("Gerrit 预检", true);
+        let task = host::begin_task(&t!("gerrit_precheck"), true);
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return fail(e),
@@ -1633,21 +1685,21 @@ impl GerritPush {
         let repo = normalize_root(&form.repo);
         let remote = form.remote.trim().to_string();
         if repo.is_empty() {
-            return fail("请选择仓库".into());
+            return fail(t!("select_repository"));
         }
         if remote.is_empty() {
-            return fail("请选择远端".into());
+            return fail(t!("select_remote"));
         }
         let Some(project) = ctx.project() else {
-            return fail("没有打开的项目".into());
+            return fail(t!("no_project_open"));
         };
         let repos = discover_repos(&project, &project.root().unwrap_or_default());
         if !repos.iter().any(|r| same_root(r, &repo)) {
-            return fail("所选仓库不在当前项目中，已拒绝预检。".into());
+            return fail(t!("selected_repository_not_current_project_precheck_was_refused"));
         }
         let remotes = git::remotes(&repo).unwrap_or_default();
         if !remotes.iter().any(|r| r.name == remote) {
-            return fail(format!("远端 `{remote}` 不存在"));
+            return fail(t!("remote_does_not_exist", remote = remote));
         }
         let url = remote_url_of(&remotes, &remote);
         if let Some(reason) = gerrit::not_gerrit_reason(&remote, &url) {
@@ -1678,7 +1730,7 @@ impl GerritPush {
                 Err(e) => (None, Some(e)),
             }
         };
-        task.report(1, Some(1), Some("预检完成"));
+        task.report(1, Some(1), Some(&t!("precheck_finished")));
         drop(task);
         let mut out = Vec::new();
         for c in &commits {
@@ -1755,11 +1807,9 @@ fn maybe_post_closed_change(id: u64, repo: &str, remote: &str, source: &str, out
 
 /// Gate message for required review fields left empty: name every missing
 /// field so the user knows exactly what to fill before pushing again.
-fn required_gate_message(missing: &[&str]) -> String {
-    format!(
-        "评审设置必填项未填写：{}。请补齐后再推送；必填项可在 设置 › 插件 › Gerrit Push 中调整。",
-        missing.join("、")
-    )
+fn required_gate_message(missing: &[String]) -> String {
+    let sep = t!("list_separator");
+    t!("required_review_fields_are_empty_fill_them_before", p0 = missing.join(&sep))
 }
 
 fn failed_result(
@@ -1797,22 +1847,30 @@ fn notify_push_result(result: &PushResult) {
         return;
     }
     if result.links.is_empty() {
-        host::notify(NotificationLevel::Info, "Gerrit 推送完成", &result.summary);
+        host::notify(NotificationLevel::Info, &t!("gerrit_push_finished"), &result.summary);
         return;
     }
     let open_label = match result.links.len() {
-        1 => "打开 Change".to_string(),
-        n if n <= OPEN_LINKS_LIMIT => format!("打开全部 {n} 个 Change"),
-        n => format!("打开前 {OPEN_LINKS_LIMIT} 个 Change（共 {n} 个）"),
+        1 => t!("open_change"),
+        n if n <= OPEN_LINKS_LIMIT => t!("open_all_changes", n = n),
+        n => t!("open_first_changes", OPEN_LINKS_LIMIT = OPEN_LINKS_LIMIT, n = n),
     };
-    let copy_label = if result.links.len() == 1 { "复制链接" } else { "复制全部链接" };
+    let copy_label = if result.links.len() == 1 {
+        t!("copy_link")
+    } else {
+        t!("copy_all_links")
+    };
     let open_arg = result.links.iter().take(OPEN_LINKS_LIMIT).map(String::as_str).collect::<Vec<_>>().join("\n");
     let actions = [
         NotificationAction::new(open_label, "open-change").argument(open_arg),
         NotificationAction::new(copy_label, "copy-change-link").argument(result.links.join("\n")),
     ];
-    let title = if result.amended { "Gerrit 补丁集已更新" } else { "Gerrit 推送成功" };
-    if let Err(e) = host::notify_with_actions(NotificationLevel::Info, title, &result.summary, &actions) {
+    let title = if result.amended {
+        t!("gerrit_patch_set_updated")
+    } else {
+        t!("pushed_gerrit")
+    };
+    if let Err(e) = host::notify_with_actions(NotificationLevel::Info, &title, &result.summary, &actions) {
         host::log(LogLevel::Warn, &format!("推送成功通知发送失败：{e}"));
     }
 }
@@ -1846,10 +1904,10 @@ fn preview_response(req: &PreviewReq) -> PreviewResponse {
     };
     let remote = form.remote.trim();
     if remote.is_empty() {
-        return fail("请选择远端".into());
+        return fail(t!("select_remote"));
     }
     if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
-        return fail("远端名称无效".into());
+        return fail(t!("invalid_remote_name"));
     }
     let source = tip.unwrap_or_else(|| "HEAD".into());
     let command = gerrit::command_preview(remote, &source, &built.destination);
@@ -2026,7 +2084,7 @@ fn compose_output(stdout: &str, stderr: &str) -> String {
     const MAX: usize = 20_000;
     if out.chars().count() > MAX {
         let mut cut: String = out.chars().take(MAX).collect();
-        cut.push_str("\n…（输出过长，已截断）");
+        cut.push_str(&t!("output_too_long_truncated"));
         return cut;
     }
     out
@@ -2037,7 +2095,7 @@ fn clip_output(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() > MAX {
         let mut cut: String = trimmed.chars().take(MAX).collect();
-        cut.push_str("\n…（输出过长，已截断）");
+        cut.push_str(&t!("output_too_long_truncated"));
         cut
     } else {
         trimmed.to_string()
@@ -2063,11 +2121,10 @@ fn extract_links(text: &str) -> Vec<String> {
 fn friendly_error(text: &str) -> String {
     let lower = text.to_lowercase();
     if lower.contains("missing change-id") || (lower.contains("change-id") && lower.contains("missing")) {
-        return "提交缺少 Change-Id，Gerrit 拒绝了推送。请安装 commit-msg 钩子后执行 git commit --amend --no-edit 补齐 Change-Id。"
-            .into();
+        return t!("commit_has_no_change_id_so_gerrit_rejected");
     }
     if lower.contains("no new changes") {
-        return "没有产生新的 Change（提交内容与已有 Change 相同）。".into();
+        return t!("no_new_change_was_created_commit_identical_existing");
     }
     if lower.contains("permission denied")
         || lower.contains("not authorized")
@@ -2075,20 +2132,20 @@ fn friendly_error(text: &str) -> String {
         || lower.contains("could not read username")
         || lower.contains("could not read password")
     {
-        return "认证失败或没有推送权限：请检查 Git 凭据、SSH Key 或远端地址。".into();
+        return t!("authentication_failed_you_lack_push_permission_check_your");
     }
     if lower.contains("is closed") || lower.contains("[change closed]") || lower.contains("change is closed") {
-        return "目标 Change 已关闭（已合并或已废弃），无法更新补丁集。".into();
+        return t!("target_change_closed_merged_abandoned_its_patch_set");
     }
     if lower.contains("non-fast-forward") || lower.contains("fetch first") {
-        return "推送被拒绝：远端有更新，请先 pull/rebase 后重试。".into();
+        return t!("push_was_rejected_because_remote_has_new_commits");
     }
     if lower.contains("does not appear to be a git repository")
         || lower.contains("could not read from remote repository")
     {
-        return "无法访问远端仓库：请检查远端地址、网络与权限。".into();
+        return t!("cannot_access_remote_repository_check_remote_url_network");
     }
-    "推送失败，请查看下方输出。".into()
+    t!("push_failed_see_output_below")
 }
 
 impl Plugin for GerritPush {
@@ -2110,7 +2167,7 @@ impl Plugin for GerritPush {
         // If activation happens inside a window context, start this window's
         // poll chain immediately: the timer carries this window, so the count
         // appears without waiting for any event or dialog.
-        if host::set_window_status_item(STATUS_ITEM, &plain_item("点击打开 Gerrit 推送窗口")).is_ok() {
+        if host::set_window_status_item(STATUS_ITEM, &plain_item(&t!("click_open_gerrit_push_window"))).is_ok() {
             host::log(LogLevel::Info, "activate window-bound; poll chain armed");
             let _ = host::schedule(STATUS_POLL_TIMER, 1000);
             return Ok(());
@@ -2119,7 +2176,7 @@ impl Plugin for GerritPush {
         // global item neutral ("normal state") for untouched windows. The
         // current window initializes on its first focus/caret signal, other
         // windows when the user switches to them.
-        host::set_status_item(STATUS_ITEM, &plain_item("点击打开 Gerrit 推送窗口"));
+        host::set_status_item(STATUS_ITEM, &plain_item(&t!("click_open_gerrit_push_window")));
         host::log(LogLevel::Info, "activate windowless; global item neutral");
         Ok(())
     }
@@ -2153,7 +2210,10 @@ impl Plugin for GerritPush {
                 Event::Other { kind, .. } if kind.as_str() == "settings-changed" => {
                     let required = self.required_fields();
                     host::log(LogLevel::Info, &format!("settings-changed: precheck={} required={:?}", self.precheck_enabled(), required));
-                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled(), "required": required }));
+                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled(), "required": required, "lang": i18n::web_lang() }));
+                    // A changed language also alters the status bar tooltip: refresh it
+                    // now instead of waiting for the next VCS event or poll timer.
+                    let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
                 }
                 // A closed window forgets its initialization: the next open
                 // initializes it again on the first focus/caret signal.
@@ -2175,7 +2235,7 @@ impl Plugin for GerritPush {
                 // budget, so borrow the background budget like the ready handler does.
                 let _task = host::begin_task("Gerrit Push", false);
                 if ctx.project().is_none() {
-                    return Err(Error::Failed("请先打开一个项目".into()));
+                    return Err(Error::Failed(t!("open_project_first")));
                 }
                 self.pending = None;
                 self.pending_head = None;
@@ -2189,31 +2249,25 @@ impl Plugin for GerritPush {
             }
             "commit-and-push" => {
                 if ctx.project().is_none() {
-                    return Err(Error::Failed("请先打开一个项目".into()));
+                    return Err(Error::Failed(t!("open_project_first")));
                 }
                 self.pending = None;
                 let draft = match host::pending_commit() {
                     Ok(Some(draft)) => draft,
                     Ok(None) => {
                         return Err(Error::Failed(
-                            "当前没有待提交的改动：请先在提交窗口勾选要提交的文件并填写提交信息。".into(),
+                            t!("there_are_no_pending_changes_commit_check_files"),
                         ))
                     }
                     Err(e) => {
-                        return Err(Error::Failed(format!(
-                            "无法读取提交窗口的待提交内容（{e}）：请从提交窗口消息上方的「提交并推送 Gerrit…」按钮执行。"
-                        )))
+                        return Err(Error::Failed(t!("cannot_read_pending_changes_commit_window_run_commit", e = e)))
                     }
                 };
                 if draft.changes.is_empty() && !draft.amend {
-                    return Err(Error::Failed(
-                        "提交窗口中没有已勾选的改动：请勾选要提交的文件后再点「提交并推送 Gerrit…」。".into(),
-                    ));
+                    return Err(Error::Failed(t!("no_changes_are_checked_commit_window_check_files")));
                 }
                 if draft.message.trim().is_empty() && !draft.amend {
-                    return Err(Error::Failed(
-                        "请先在提交窗口填写提交信息，再点「提交并推送 Gerrit…」。".into(),
-                    ));
+                    return Err(Error::Failed(t!("fill_commit_message_commit_window_first_then_click")));
                 }
                 let mut roots: Vec<String> = Vec::new();
                 for change in &draft.changes {
@@ -2223,10 +2277,8 @@ impl Plugin for GerritPush {
                     }
                 }
                 if roots.len() > 1 {
-                    return Err(Error::Failed(format!(
-                        "当前提交包含多个仓库的改动（{}），不支持一步提交并推送；请先使用原生提交，再通过「推送到 Gerrit…」推送。",
-                        roots.join("、")
-                    )));
+                    let sep = t!("list_separator");
+                    return Err(Error::Failed(t!("pending_commit_contains_changes_several_repositories_commit_natively", p0 = roots.join(&sep))));
                 }
                 // An amend-only draft names no repository; fall back to the single
                 // repository the project maps (a sub-directory repo counts), then to
@@ -2258,7 +2310,7 @@ impl Plugin for GerritPush {
             "open-change" => {
                 let links = change_links_from_arg(arg);
                 if links.is_empty() {
-                    return Err(Error::Failed("没有可打开的 Change 链接：请先推送到 Gerrit。".into()));
+                    return Err(Error::Failed(t!("there_are_no_change_links_open_push_gerrit")));
                 }
                 let mut opened = 0usize;
                 for link in links.iter().take(OPEN_LINKS_LIMIT) {
@@ -2268,23 +2320,23 @@ impl Plugin for GerritPush {
                     }
                 }
                 if opened == 0 {
-                    return Err(Error::Failed("打开 Change 链接失败，请查看 IDE 日志。".into()));
+                    return Err(Error::Failed(t!("failed_open_change_link_see_ide_log")));
                 }
                 if links.len() > OPEN_LINKS_LIMIT {
                     host::notify(
                         NotificationLevel::Warning,
                         "Gerrit Change",
-                        &format!("已打开前 {OPEN_LINKS_LIMIT} 个 Change，其余 {} 个请在推送窗口复制。", links.len() - OPEN_LINKS_LIMIT),
+                        &t!("opened_first_changes_copy_remaining_push_window", OPEN_LINKS_LIMIT = OPEN_LINKS_LIMIT, p0 = links.len() - OPEN_LINKS_LIMIT),
                     );
                 }
                 Ok(None)
             }
             "copy-change-link" => {
                 let Some(text) = arg.map(str::trim).filter(|t| !t.is_empty()) else {
-                    return Err(Error::Failed("没有可复制的 Change 链接：请先推送到 Gerrit。".into()));
+                    return Err(Error::Failed(t!("there_are_no_change_links_copy_push_gerrit")));
                 };
                 host::copy_to_clipboard(text)
-                    .map_err(|e| Error::Failed(format!("复制失败（{e}）：请在 Settings › Plugins 允许 clipboard 权限。")))?;
+                    .map_err(|e| Error::Failed(t!("copy_failed_allow_clipboard_permission_settings_plugins", e = e)))?;
                 Ok(None)
             }
             other => Err(Error::NotFound(format!("unknown command {other}"))),
@@ -2296,7 +2348,8 @@ impl Views for GerritPush {
     fn render(&mut self, view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
         // The window is a dialog rendered by web/index.html; this is only a fallback.
         if view == VIEW {
-            Ok(View::message("Gerrit Push 由 web/index.html 渲染"))
+            let message = t!("gerrit_push_rendered_web_index_html");
+            Ok(View::message(&message))
         } else {
             Err(Error::NotFound(view.into()))
         }
@@ -3711,7 +3764,7 @@ mod tests {
         let changed = || Event::Other { kind: "settings-changed".into(), data: "{}".into() };
         plugin.handle_events(&[changed()], &host.invocation());
         let messages = view_texts(&host);
-        assert!(messages.iter().any(|m| m.contains("\"op\":\"settings-changed\"") && m.contains("\"precheck\":true")), "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("\"op\":\"settings-changed\"") && m.contains("\"precheck\":true") && m.contains("\"lang\":\"zh\"")), "{messages:?}");
         host.set_setting("precheck", "false");
         plugin.handle_events(&[changed()], &host.invocation());
         let messages = view_texts(&host);
@@ -3795,6 +3848,7 @@ mod tests {
         let state = messages.iter().find(|m| m.contains("\"op\":\"state\"")).expect("state sent");
         // serde_json sorts object keys, so check the flags individually.
         assert!(state.contains("\"required\":{"), "{state}");
+        assert!(state.contains("\"lang\":\"zh\""), "{state}");
         for flag in ["\"reviewers\":false", "\"cc\":false", "\"topic\":false", "\"hashtags\":false"] {
             assert!(state.contains(flag), "{state}");
         }
@@ -4040,5 +4094,18 @@ mod tests {
         let messages = view_texts(&host);
         let result = messages.iter().find(|m| m.contains("\"op\":\"precheck-result\"")).expect("precheck-result sent");
         assert!(result.contains("\"verdict\":\"update\""), "{result}");
+    }
+
+    #[test]
+    fn english_messages_follow_the_ui_language() {
+        let guard = i18n::with_test_lang(i18n::Lang::En);
+        let item = status_item_for("repo", false, "feature", "origin", "master", Some(2));
+        assert!(item.tooltip.unwrap_or_default().contains("2 commits ahead"));
+        assert!(friendly_error("no new changes").contains("No new Change"));
+        let state = State { lang: i18n::web_lang().into(), ..Default::default() };
+        assert_eq!(state.lang, "en");
+        drop(guard);
+        let zh_item = status_item_for("repo", false, "feature", "origin", "master", Some(2));
+        assert!(zh_item.tooltip.unwrap_or_default().contains("领先"));
     }
 }

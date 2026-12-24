@@ -47,6 +47,13 @@ $entries.Add([pscustomobject]@{ Source = (Join-Path $root 'dist/plugin.wasm'); N
 Get-ChildItem (Join-Path $root 'web') -File | Sort-Object Name | ForEach-Object {
     $entries.Add([pscustomobject]@{ Source = $_.FullName; Name = "web/$($_.Name)" })
 }
+# 清单与设置页文案的中英文译文：IDE 按界面语言读取 locales/<tag>.json
+$locales = Join-Path $root 'locales'
+if (Test-Path $locales) {
+    Get-ChildItem $locales -File | Sort-Object Name | ForEach-Object {
+        $entries.Add([pscustomobject]@{ Source = $_.FullName; Name = "locales/$($_.Name)" })
+    }
+}
 # README 里引用了 docs/*.png，截图必须随包一起发布，否则包内 README 图裂
 $docs = Join-Path $root 'docs'
 if (Test-Path $docs) {
