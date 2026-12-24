@@ -234,6 +234,34 @@ pub fn base_commit(repo: &str, remote: &str, target: &str) -> Option<String> {
     None
 }
 
+/// Outcome of an auto-fetch attempt.
+pub enum FetchOutcome {
+    Fetched,
+    /// The remote has no such branch yet (first push of a new branch).
+    MissingBranch,
+}
+
+/// Refreshes `<remote>/<branch>` from the remote with `git fetch <remote> <branch>`.
+/// Names that git would parse as options are refused before spawning anything.
+/// A missing remote branch is not a failure: a new branch has nothing to fetch
+/// yet. Any other failure returns the first stderr line as the reason.
+pub fn fetch(repo: &str, remote: &str, branch: &str) -> Result<FetchOutcome, String> {
+    let safe = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+    if !safe(remote) || !safe(branch) {
+        return Err("invalid remote or branch name".into());
+    }
+    let out = git(repo, &["fetch", remote, branch]).map_err(|e| e.to_string())?;
+    if out.status == Some(0) {
+        return Ok(FetchOutcome::Fetched);
+    }
+    let reason = first_line(&out.stderr).or_else(|| first_line(&out.stdout)).unwrap_or_else(|| t!("git_fetch_failed"));
+    let lower = reason.to_lowercase();
+    if lower.contains("couldn't find remote ref") || lower.contains("could not find remote ref") {
+        return Ok(FetchOutcome::MissingBranch);
+    }
+    Err(reason)
+}
+
 /// Commits reachable from HEAD but not from `base` (newest first), or the last
 /// `limit` commits of HEAD when there is no base.
 pub fn log_commits(repo: &str, base: Option<&str>, limit: u32) -> Result<Vec<CommitInfo>, Error> {

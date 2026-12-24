@@ -31,6 +31,9 @@ const STATUS_POLL_TIMER: &str = "gerrit-status-poll";
 const STATUS_POLL_MS: u32 = 120_000;
 /// Notification buttons open at most this many Change tabs at once.
 const OPEN_LINKS_LIMIT: usize = 10;
+/// Same-target auto-fetch is skipped within this window so the automatic
+/// precheck right after a state load does not fetch the remote twice.
+const FETCH_DEDUPE_MS: u64 = 5_000;
 
 /// One project's computed status bar item plus the facts behind it.
 struct ComputedStatus {
@@ -133,6 +136,9 @@ struct State {
     hook_hint: String,
     /// Known non-Gerrit remote (GitHub/GitLab…): push is refused with this reason.
     push_blocked: Option<String>,
+    /// Result of the automatic `git fetch <remote>/<target>` before the commit
+    /// list was read (None when disabled, skipped, or the branch is new).
+    fetch_note: Option<FetchNote>,
     /// Settings › Plugins › Gerrit Push 「推送前预检」 switch (default on).
     precheck_enabled: bool,
     /// Settings › Plugins › Gerrit Push required review fields (default off).
@@ -152,6 +158,15 @@ struct WorktreeView {
     truncated: bool,
     /// Untracked new files, which the amend flow never folds in.
     untracked: usize,
+}
+
+/// Auto-fetch result shown as a notice in the push window; the text is
+/// localized by the backend when the state or precheck result is built.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchNote {
+    ok: bool,
+    text: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -247,6 +262,11 @@ struct GerritPush {
     /// project root because the invocation carries no window id; two windows
     /// of one project share the same count anyway.
     initialized_roots: HashSet<String>,
+    /// Target key (`repo|remote|branch`), start time and note of the last
+    /// auto-fetch attempt. An immediate duplicate fetch is skipped and its note
+    /// replayed: opening the dialog runs ready, then open-push posts a reload
+    /// that runs ready again, and both states must show the same fetch result.
+    last_fetch: Option<(String, u64, Option<FetchNote>)>,
 }
 
 fn now_ms() -> u64 {
@@ -324,6 +344,58 @@ impl GerritPush {
     /// every server-side precheck operation, including the amend-push gate.
     fn precheck_enabled(&self) -> bool {
         host::setting_bool("precheck").unwrap_or(true)
+    }
+
+    /// Settings › Plugins › Gerrit Push 「自动 fetch」 switch (default on).
+    fn auto_fetch_enabled(&self) -> bool {
+        host::setting_bool("autoFetch").unwrap_or(true)
+    }
+
+    /// Refreshes `<remote>/<branch>` before the commit list / precheck is read
+    /// when auto-fetch is on. Returns the notice for the dialog: None when the
+    /// setting is off, the names are unsafe to pass to git, the remote has no
+    /// such branch yet (a new branch, nothing to fetch), or the same target was
+    /// fetched less than FETCH_DEDUPE_MS ago. A failed fetch is only a warning
+    /// notice — the caller keeps using the locally known remote state.
+    fn auto_fetch(&mut self, repo: &str, remote: &str, branch: &str) -> Option<FetchNote> {
+        if !self.auto_fetch_enabled() {
+            return None;
+        }
+        let safe = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+        if !safe(remote) || !safe(branch) {
+            return None;
+        }
+        let key = format!("{}|{}|{}", root_key(repo), remote, branch);
+        let started = now_ms();
+        if let Some((last_key, at, last_note)) = &self.last_fetch {
+            if *last_key == key && started.saturating_sub(*at) < FETCH_DEDUPE_MS {
+                host::log(LogLevel::Info, "auto-fetch: skipped (same target fetched just now), note replayed");
+                return last_note.clone();
+            }
+        }
+        let (note, outcome) = match git::fetch(repo, remote, branch) {
+            Ok(git::FetchOutcome::Fetched) => (
+                Some(FetchNote { ok: true, text: t!("auto_fetched_remote_branch", remote = remote, branch = branch) }),
+                "fetched",
+            ),
+            Ok(git::FetchOutcome::MissingBranch) => (None, "missing-branch"),
+            Err(reason) => (
+                Some(FetchNote {
+                    ok: false,
+                    text: t!("auto_fetch_failed_remote_branch", remote = remote, branch = branch, reason = reason),
+                }),
+                "failed",
+            ),
+        };
+        self.last_fetch = Some((key, started, note.clone()));
+        host::log(
+            LogLevel::Info,
+            &format!(
+                "auto-fetch repo={repo} remote={remote} branch={branch} outcome={outcome} ms={}",
+                now_ms().saturating_sub(started)
+            ),
+        );
+        note
     }
 
     /// Required review fields from the Settings › Plugins 「评审必填项」
@@ -641,6 +713,14 @@ impl GerritPush {
         }
         state.branches = git::branches(&repo, &state.remote);
         state.target = choose_target(target_override, &state.branch);
+        let remote_url = remote_url_of(&state.remotes, &state.remote);
+        state.hook_hint = hook_hint(&remote_url);
+        state.push_blocked = gerrit::not_gerrit_reason(&state.remote, &remote_url);
+        // Auto-fetch refreshes <remote>/<target> before the commit list is read.
+        // A known non-Gerrit remote is never fetched (pushing is blocked there).
+        if state.push_blocked.is_none() {
+            state.fetch_note = self.auto_fetch(&repo, &state.remote, &state.target);
+        }
         let base = git::base_commit(&repo, &state.remote, &state.target);
         state.base_found = base.is_some();
         let limit = if state.base_found { 100 } else { 30 };
@@ -655,9 +735,6 @@ impl GerritPush {
         state.missing_change_ids =
             state.commits.iter().filter(|c| !c.has_change_id).map(|c| c.hash.clone()).collect();
         state.dirty_files = git::changed_files(&repo);
-        let remote_url = remote_url_of(&state.remotes, &state.remote);
-        state.hook_hint = hook_hint(&remote_url);
-        state.push_blocked = gerrit::not_gerrit_reason(&state.remote, &remote_url);
         state.pending = self.pending_view(&repo);
         if let Some(pending) = &mut state.pending {
             if !state.repos.iter().any(|r| same_root(r, &pending.repo)) {
@@ -1709,7 +1786,16 @@ impl GerritPush {
             Ok(t) => t,
             Err(e) => return fail(e),
         };
-        let base = git::base_commit(&repo, &remote, &built.branch);
+        // Auto-fetch before reading the local base; a fetch that moves
+        // <remote>/<target> is reported as baseChanged so the page reloads the
+        // commit list instead of showing verdicts for a stale range.
+        let base_before = git::base_commit(&repo, &remote, &built.branch);
+        let fetch_note = self.auto_fetch(&repo, &remote, &built.branch);
+        let base = match &fetch_note {
+            Some(n) if n.ok => git::base_commit(&repo, &remote, &built.branch),
+            _ => base_before.clone(),
+        };
+        let base_changed = base != base_before;
         let commits = match git::log_commits(&repo, base.as_deref(), 100) {
             Ok(c) => c,
             Err(e) => return fail(e.to_string()),
@@ -1763,6 +1849,8 @@ impl GerritPush {
             "ok": true,
             "server": { "available": queried.is_some(), "reason": reason },
             "target": built.branch,
+            "fetch": fetch_note,
+            "baseChanged": base_changed,
             "commits": out,
         })
     }
@@ -2210,7 +2298,13 @@ impl Plugin for GerritPush {
                 Event::Other { kind, .. } if kind.as_str() == "settings-changed" => {
                     let required = self.required_fields();
                     host::log(LogLevel::Info, &format!("settings-changed: precheck={} required={:?}", self.precheck_enabled(), required));
-                    post(serde_json::json!({ "op": "settings-changed", "precheck": self.precheck_enabled(), "required": required, "lang": i18n::web_lang() }));
+                    post(serde_json::json!({
+                        "op": "settings-changed",
+                        "precheck": self.precheck_enabled(),
+                        "autoFetch": self.auto_fetch_enabled(),
+                        "required": required,
+                        "lang": i18n::web_lang()
+                    }));
                     // A changed language also alters the status bar tooltip: refresh it
                     // now instead of waiting for the next VCS event or poll timer.
                     let _ = host::schedule(STATUS_TIMER, STATUS_DEBOUNCE_MS);
@@ -4003,6 +4097,15 @@ mod tests {
     /// Mock for the precheck op: two listed commits, the first carrying the
     /// Change-Id answered by the SSH channel, the second without one.
     fn install_precheck_mock(with_ssh: bool, ssh_json: &str) -> openidea_plugin::mock::MockHost {
+        install_precheck_mock_fetch(with_ssh, ssh_json, 0, "")
+    }
+
+    fn install_precheck_mock_fetch(
+        with_ssh: bool,
+        ssh_json: &str,
+        fetch_status: i32,
+        fetch_stderr: &str,
+    ) -> openidea_plugin::mock::MockHost {
         use openidea_plugin::ProcessOutput;
         use openidea_plugin::mock::MockHost;
 
@@ -4013,7 +4116,8 @@ mod tests {
         };
         let host = MockHost::install().with_capabilities(&caps);
         host.set_project_root(Some("/work/proj"));
-        host.on_process("git", |args, _stdin| {
+        let fetch_stderr = fetch_stderr.to_string();
+        host.on_process("git", move |args, _stdin| {
             let joined = args.join(" ");
             let out = |status: i32, stdout: &str, stderr: &str| {
                 Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
@@ -4022,6 +4126,8 @@ mod tests {
                 out(0, "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n", "")
             } else if joined.contains("rev-parse --show-toplevel") {
                 out(0, "/work/proj\n", "")
+            } else if joined.contains(" fetch ") {
+                out(fetch_status, "", &fetch_stderr)
             } else if joined.contains("rev-parse --verify --quiet refs/remotes/") {
                 out(1, "", "")
             } else if joined.contains(" log ") {
@@ -4096,12 +4202,277 @@ mod tests {
         assert!(result.contains("\"verdict\":\"update\""), "{result}");
     }
 
+    /// Mock for build_state: Gerrit remote, a fetch answered with
+    /// (status, stderr) and a base commit that always exists.
+    fn install_state_mock(
+        remote_line: &str,
+        fetch_status: i32,
+        fetch_stderr: &str,
+    ) -> openidea_plugin::mock::MockHost {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        let remote_line = remote_line.to_string();
+        let fetch_stderr = fetch_stderr.to_string();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(0, &remote_line, "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains(" fetch ") {
+                out(fetch_status, "", &fetch_stderr)
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "feature-6.7\n", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "")
+            } else if joined.contains("for-each-ref") {
+                out(0, "origin/feature-6.7\norigin/master\n", "")
+            } else if joined.contains("rev-parse --verify --quiet refs/remotes/origin/feature-6.7") {
+                out(0, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n", "")
+            } else if joined.contains(" log ") {
+                out(0, "", "")
+            } else if joined.contains("status --porcelain") {
+                out(0, "", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host
+    }
+
+    const GERRIT_REMOTE_LINES: &str =
+        "origin\tssh://u@gerrit.example.com:29418/team/proj.git (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj.git (push)\n";
+
+    #[test]
+    fn auto_fetch_setting_defaults_on_and_reads_switch() {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["storage"]);
+        let plugin = GerritPush::default();
+        assert!(plugin.auto_fetch_enabled());
+        host.set_setting("autoFetch", "false");
+        assert!(!plugin.auto_fetch_enabled());
+        host.set_setting("autoFetch", "true");
+        assert!(plugin.auto_fetch_enabled());
+    }
+
+    #[test]
+    fn build_state_auto_fetches_target_branch_before_reading_base() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 0, "");
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_none(), "{:?}", state.fatal);
+        let note = state.fetch_note.expect("auto-fetch note");
+        assert!(note.ok, "{}", note.text);
+        assert!(note.text.contains("origin/feature-6.7"), "{}", note.text);
+        let runs = host.process_runs();
+        let fetch_pos = runs
+            .iter()
+            .position(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch"))
+            .expect("git fetch ran");
+        assert_eq!(
+            runs[fetch_pos].args.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["-C", "/work/proj", "fetch", "origin", "feature-6.7"]
+        );
+        let base_pos = runs
+            .iter()
+            .position(|r| r.args.iter().any(|a| a == "refs/remotes/origin/feature-6.7^{commit}"))
+            .expect("base read");
+        assert!(fetch_pos < base_pos, "fetch must run before the base commit is read");
+    }
+
+    #[test]
+    fn auto_fetch_switch_off_skips_fetch() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 0, "");
+        host.set_setting("autoFetch", "false");
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_none(), "{:?}", state.fatal);
+        assert!(state.fetch_note.is_none());
+        assert!(!host.process_runs().iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch")));
+    }
+
+    #[test]
+    fn auto_fetch_failure_is_a_warning_not_fatal() {
+        let host = install_state_mock(
+            GERRIT_REMOTE_LINES,
+            128,
+            "fatal: unable to access 'https://gerrit.example.com/': Could not resolve host\n",
+        );
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_none(), "{:?}", state.fatal);
+        let note = state.fetch_note.expect("warning note");
+        assert!(!note.ok, "{}", note.text);
+        assert!(note.text.contains("origin/feature-6.7"), "{}", note.text);
+        assert!(note.text.contains("Could not resolve host"), "{}", note.text);
+        // The state is still built from the locally known remote state.
+        assert!(state.base_found);
+        assert_eq!(state.target, "feature-6.7");
+    }
+
+    #[test]
+    fn auto_fetch_missing_remote_branch_stays_quiet() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 128, "fatal: couldn't find remote ref feature-6.7\n");
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_none(), "{:?}", state.fatal);
+        assert!(state.fetch_note.is_none(), "a new branch has nothing to fetch yet");
+        assert!(host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "fetch")));
+    }
+
+    #[test]
+    fn auto_fetch_skips_non_gerrit_remote() {
+        let remote = "origin\thttps://github.com/u/proj.git (fetch)\norigin\thttps://github.com/u/proj.git (push)\n";
+        let host = install_state_mock(remote, 0, "");
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.push_blocked.is_some());
+        assert!(state.fetch_note.is_none());
+        assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "fetch")));
+    }
+
+    #[test]
+    fn auto_fetch_skips_option_like_target_branch() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 0, "");
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "--upload-pack=touch");
+        assert!(state.fetch_note.is_none());
+        assert!(
+            !host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "fetch")),
+            "unsafe branch names must never reach git fetch"
+        );
+    }
+
+    #[test]
+    fn precheck_auto_fetches_and_skips_immediate_repeat() {
+        let host = install_precheck_mock(true, SSH_ABANDONED);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let first = view_texts(&host);
+        let result = first
+            .iter()
+            .find(|m| m.contains("\"op\":\"precheck-result\""))
+            .expect("precheck-result sent")
+            .clone();
+        assert!(result.contains("\"fetch\":{\"ok\":true"), "{result}");
+        assert!(result.contains("已自动 fetch origin/master"), "{result}");
+        assert!(result.contains("\"baseChanged\":false"), "{result}");
+        assert!(host.process_runs().iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch")));
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let all = view_texts(&host);
+        let results: Vec<&String> = all.iter().filter(|m| m.contains("\"op\":\"precheck-result\"")).collect();
+        assert_eq!(results.len(), 2);
+        assert!(results[1].contains("\"fetch\":{\"ok\":true"), "{}", results[1]);
+        assert!(results[1].contains("已自动 fetch origin/master"), "{}", results[1]);
+        let fetch_runs = host
+            .process_runs()
+            .into_iter()
+            .filter(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch"))
+            .count();
+        assert_eq!(fetch_runs, 1, "an immediate repeat precheck must reuse the fetch just made");
+    }
+
+    #[test]
+    fn repeated_state_load_replays_the_fetch_note_without_refetching() {
+        // Opening the dialog runs ready, then open-push posts a reload that runs
+        // ready again; both states must carry the same fetch note (no flash).
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 0, "");
+        let mut plugin = GerritPush::default();
+        let first = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        let second = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        let first_note = first.fetch_note.expect("first state has the fetch note");
+        let second_note = second.fetch_note.expect("second state replays the fetch note");
+        assert_eq!(first_note.text, second_note.text);
+        let fetch_runs = host
+            .process_runs()
+            .into_iter()
+            .filter(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch"))
+            .count();
+        assert_eq!(fetch_runs, 1, "the reload right after opening must reuse the fetch result");
+    }
+
+    #[test]
+    fn precheck_reports_base_changed_when_fetch_moves_base() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:git", "process:ssh", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        let base_reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let reads = base_reads.clone();
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("remote -v") {
+                out(0, GERRIT_REMOTE_LINES, "")
+            } else if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains(" fetch ") {
+                out(0, "", "")
+            } else if joined.contains("rev-parse --verify --quiet refs/remotes/") {
+                let n = reads.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    out(0, "1111111111111111111111111111111111111111\n", "")
+                } else {
+                    out(0, "3333333333333333333333333333333333333333\n", "")
+                }
+            } else if joined.contains(" log ") {
+                out(0, "2222222222222222222222222222222222222222\x1f2222222\x1fB\x1fb@x.com\x1f2026-12-22T09:00:00+08:00\x1ffeat: y\x1ffeat: y\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567\x1e", "")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        host.on_process("ssh", |_args, _stdin| {
+            Ok(ProcessOutput { status: Some(0), stdout: SSH_ABANDONED.replace("ABANDONED", "NEW"), stderr: String::new() })
+        });
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages
+            .iter()
+            .find(|m| m.contains("\"op\":\"precheck-result\""))
+            .expect("precheck-result sent");
+        assert!(result.contains("\"baseChanged\":true"), "{result}");
+        assert_eq!(base_reads.load(Ordering::SeqCst), 2, "the base is read again after a successful fetch");
+    }
+
+    #[test]
+    fn precheck_continues_when_auto_fetch_fails() {
+        let host = install_precheck_mock_fetch(
+            true,
+            SSH_ABANDONED,
+            128,
+            "fatal: unable to access 'https://gerrit.example.com/': Failed to connect\n",
+        );
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PRECHECK_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages
+            .iter()
+            .find(|m| m.contains("\"op\":\"precheck-result\""))
+            .expect("precheck-result sent");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(result.contains("\"fetch\":{\"ok\":false"), "{result}");
+        assert!(result.contains("Failed to connect"), "{result}");
+        assert!(result.contains("\"verdict\":\"abandoned\""), "{result}");
+    }
+
     #[test]
     fn english_messages_follow_the_ui_language() {
         let guard = i18n::with_test_lang(i18n::Lang::En);
         let item = status_item_for("repo", false, "feature", "origin", "master", Some(2));
         assert!(item.tooltip.unwrap_or_default().contains("2 commits ahead"));
         assert!(friendly_error("no new changes").contains("No new Change"));
+        assert!(t!("auto_fetched_remote_branch", remote = "origin", branch = "main").contains("Auto-fetched origin/main"));
         let state = State { lang: i18n::web_lang().into(), ..Default::default() };
         assert_eq!(state.lang, "en");
         drop(guard);

@@ -41,6 +41,7 @@
     "commit_push_gerrit": "提交并推送 Gerrit",
     "commit_s_change_id_has_change_gerrit": "该提交的 Change-Id 在 Gerrit 上有 Change #{number}（分支 {branch}，{status}），但目标分支 {target} 上还没有对应 Change（常见于 cherry-pick 跨分支）：推送会在目标分支新建一个 Change，不会更新分支 {branch} 上的那个。",
     "commits": "提交",
+    "commits_meta_dirty": "工作区有 {count} 项未提交改动，不会被推送",
     "commits_push_are_already_latest_patch_set": "将推送的提交已是各自 Change 的最新补丁集，无需推送；有新改动请用「Amend 并更新补丁集」",
     "commits_push_are_already_latest_patch_set_2": "将推送的提交已是最新补丁集，无需执行推送；有新改动请用「Amend 并更新补丁集」。",
     "commits_push_have_no_change_id_gerrit": "{count} 个将推送的提交缺少 Change-Id，Gerrit 通常会拒绝推送。",

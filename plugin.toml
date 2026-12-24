@@ -16,6 +16,7 @@ Main Features
 · Amend HEAD to add Change-Id: when HEAD lacks a Change-Id and the commit-msg hook is installed, one click runs amend --no-edit to let the hook generate it and refreshes the commit list (the temporary index commit is seeded from HEAD, so staged changes are unaffected)
 · Persistent status bar entry: shows the number of commits the current branch is ahead of its remote (Gerrit ⇡ N); click to open the push window; refreshes automatically after commits, branch switches, and fetch
 · Non-Gerrit remote detection: known non-Gerrit remotes such as GitHub/GitLab show Gerrit ⚠ and block pushing, avoiding accidental pushes to refs/for/
+· Auto-fetch: before the push window loads the commit list (open / refresh) and before the precheck runs, runs git fetch <remote> <target branch> so ahead counts and precheck results come from the latest remote; on by default and can be turned off in Settings › Plugins, and a failed fetch only shows a notice without blocking the push
 
 This plugin covers only the main push-window features and does not include a code review UI (the Change list, scoring, comments, etc. are still done on the Gerrit web page).
 

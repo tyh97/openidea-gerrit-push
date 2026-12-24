@@ -24,6 +24,7 @@
     btnCopyRef: $("btnCopyRef"),
     commitSummary: $("commitSummary"),
     commitsNotice: $("commitsNotice"),
+    commitsMeta: $("commitsMeta"),
     commitList: $("commitList"),
     commitsCard: $("commitsCard"),
     commitsTitle: $("commitsTitle"),
@@ -338,6 +339,33 @@
     }
   }
 
+  // Compact one-line statuses under the card title: the dirty working-tree
+  // reminder and the auto-fetch note. Full-width notice boxes are reserved for
+  // things that need attention (missing Change-Id, detached HEAD, closed Change).
+  function renderCommitsMeta(sel, commitMode) {
+    if (!el.commitsMeta) return;
+    el.commitsMeta.innerHTML = "";
+    const items = [];
+    if (!commitMode && sel.dirtyFiles > 0 && !s.amendConfirm) {
+      items.push({ cls: "", text: I18N.t("commits_meta_dirty", { count: sel.dirtyFiles }) });
+    }
+    if (sel.fetchNote && sel.fetchNote.text) {
+      items.push({
+        cls: sel.fetchNote.ok ? "" : " meta-warn",
+        text: sel.fetchNote.text,
+        title: sel.fetchNote.text,
+      });
+    }
+    for (const item of items) {
+      const span = document.createElement("span");
+      span.className = "commit-meta-item" + item.cls;
+      span.textContent = item.text;
+      if (item.title) span.title = item.title;
+      el.commitsMeta.appendChild(span);
+    }
+    show(el.commitsMeta, items.length > 0);
+  }
+
   function renderCommits() {
     const sel = s.sel || {};
     const commitMode = s.mode === "commit";
@@ -352,17 +380,7 @@
       s.amendConfirm = false;
       s.amendSel = null;
     }
-
-    if (!commits.length) {
-      el.commitsNotice.appendChild(
-        noticeNode(
-          "info",
-          commitMode
-            ? I18N.t("no_previous_unpushed_commits_only_new_commit")
-            : I18N.t("no_commits_push_current_branch_not_ahead", { remote: sel.remote || "origin", target: sel.target || "master" })
-        )
-      );
-    }
+    renderCommitsMeta(sel, commitMode);
     if (!sel.baseFound && commits.length) {
       el.commitsNotice.appendChild(
         noticeNode(
@@ -385,13 +403,8 @@
       el.commitsNotice.appendChild(noticeNode("warn", I18N.t("detached_head_selected_commit_will_be_pushed")));
     }
     if (sel.dirtyFiles > 0 && !commitMode) {
-      // During amend confirmation the panel itself lists the worktree changes,
-      // so the generic dirty warning is redundant (and misleading) there.
-      if (!s.amendConfirm) {
-        el.commitsNotice.appendChild(
-          noticeNode("warn", I18N.t("working_tree_has_uncommitted_changes_they_will", { count: sel.dirtyFiles }))
-        );
-      }
+      // The dirty reminder lives in the compact meta line; during amend
+      // confirmation the panel itself lists the worktree changes.
       // Amend-and-push: fold the tracked worktree changes into HEAD and send
       // a new patch set of the same Change (message + Change-Id preserved).
       if (canAmendPush()) {
@@ -631,6 +644,13 @@
       row.appendChild(main);
       el.commitList.appendChild(row);
     });
+
+    if (!commits.length && !commitMode) {
+      const empty = document.createElement("div");
+      empty.className = "empty-commits";
+      empty.textContent = I18N.t("no_commits_push_current_branch_not_ahead", { remote: sel.remote || "origin", target: sel.target || "master" });
+      el.commitList.appendChild(empty);
+    }
   }
 
   function canAmendPush() {
@@ -1226,6 +1246,14 @@
     if (msg.id !== s.precheckSeq) return;
     s.precheckRunning = false;
     s.precheck = msg.ok ? msg : { ok: false, error: msg.error || I18N.t("pre_check_failed"), server: { available: false }, commits: [] };
+    if (msg.ok && msg.fetch && s.sel) s.sel.fetchNote = msg.fetch;
+    if (msg.baseChanged && s.sel && !s.pushing) {
+      // The auto-fetch moved <remote>/<target>: reload the commit list (the
+      // fresh state schedules the precheck again) instead of showing verdicts
+      // for a stale range.
+      refreshState({ repo: s.sel.repo, remote: s.sel.remote, target: el.targetInput.value.trim() });
+      return;
+    }
     renderCommits();
     updatePushEnabled();
     if (s.intercept) refreshIntercept();
@@ -1425,6 +1453,7 @@
     }
     if (!s.sel) return;
     s.sel.precheckEnabled = msg.precheck !== false;
+    if (msg.autoFetch === false) s.sel.fetchNote = null;
     if (msg.required) s.sel.required = msg.required;
     if (s.sel.precheckEnabled) {
       schedulePrecheck();

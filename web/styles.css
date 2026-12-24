@@ -337,6 +337,12 @@ input[type="text"].invalid, textarea.invalid { border-color: var(--danger); }
 .hint.small { font-size: 11px; line-height: 1.5; }
 .empty-commits { color: var(--fg-muted); font-size: 12px; padding: 14px 8px; text-align: center; }
 
+/* Compact one-line statuses under the 提交 title (dirty tree, auto-fetch) so
+   full-width notice boxes are kept for what needs attention. */
+.commits-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; margin: -2px 0 6px; font-size: 11.5px; color: var(--fg-muted); min-width: 0; }
+.commit-meta-item { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.commit-meta-item.meta-warn { color: var(--warning); }
+
 .pending-message {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

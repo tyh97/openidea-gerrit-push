@@ -40,6 +40,7 @@
     "commit_push_gerrit": "Commit and push to Gerrit",
     "commit_s_change_id_has_change_gerrit": "This commit's Change-Id has Change #{number} on Gerrit (branch {branch}, {status}), but no matching Change on target branch {target} (common with cherry-picks across branches): pushing creates a new Change on the target branch and does not update the one on {branch}.",
     "commits": "Commits",
+    "commits_meta_dirty": "Working tree has {count} uncommitted changes; they won't be pushed",
     "commits_push_are_already_latest_patch_set": "The commits to push are already the latest patch set of their Changes; nothing to push. For new changes, use \"Amend and update patch set\"",
     "commits_push_are_already_latest_patch_set_2": "The commits to push are already the latest patch set; no push needed. For new changes, use \"Amend and update patch set\".",
     "commits_push_have_no_change_id_gerrit": "{count} commits to push have no Change-Id; Gerrit usually rejects the push.",

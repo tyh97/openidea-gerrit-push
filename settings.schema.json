@@ -19,6 +19,12 @@
       "description": "After the push window opens, automatically queries the server-side status of each Change-Id to be pushed and labels each as new / new patch set / merged / abandoned / branch mismatch; when a closed Change is found, disables pushing in advance and provides one-click options to restore it or use a new Change-Id, and also blocks closed Changes before Amend and update patch set. When off, skips these server queries and blockers and pushes directly for speed; closed Changes still get an action entry after a failed push, and explicitly clicking \"Restore Change and…\" still performs the restore. Requires the optional process:ssh permission; automatically degrades to local-only checks when denied or when SSH is unavailable. Changes to this toggle are synced immediately to open push windows.",
       "default": true
     },
+    "autoFetch": {
+      "type": "boolean",
+      "title": "Auto-fetch before loading commits and prechecking",
+      "description": "When the push window opens or refreshes, and before the precheck runs, automatically runs git fetch <remote> <target branch> so the ahead commits and precheck results are based on the latest remote; when off, the locally known remote state is used. A failed fetch (or a target branch that does not exist on the remote yet) only shows a notice and does not block pushing. A change takes effect on the next load or precheck.",
+      "default": true
+    },
     "requiredReviewFields": {
       "type": "array",
       "presentation": "checkbox-list",
