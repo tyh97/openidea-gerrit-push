@@ -5,6 +5,10 @@ use openidea_plugin::host::{self, Command};
 use openidea_plugin::{CommitDraft, Error, LogLevel, ProcessOutput};
 use serde::Serialize;
 
+/// Hard cap for the automatic `git fetch` (network): a dead remote must not
+/// consume the whole host call budget.
+const FETCH_TIMEOUT_MS: u32 = 20_000;
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteInfo {
@@ -250,7 +254,17 @@ pub fn fetch(repo: &str, remote: &str, branch: &str) -> Result<FetchOutcome, Str
     if !safe(remote) || !safe(branch) {
         return Err("invalid remote or branch name".into());
     }
-    let out = git(repo, &["fetch", remote, branch]).map_err(|e| e.to_string())?;
+    // A network fetch can hang on an unreachable host: bound it by a hard
+    // timeout clamped to the remaining host call budget, so it cannot eat the
+    // whole call budget and trap the plugin instance.
+    let cmd = Command::new("git").args(["-C", repo, "fetch", remote, branch]);
+    let started = process_now_ms();
+    let result = crate::jobs::run_bounded(&cmd, None, FETCH_TIMEOUT_MS);
+    let ms = process_now_ms().saturating_sub(started);
+    if ms >= 1_000 {
+        host::log(LogLevel::Warn, &format!("slow host process: git fetch ms={ms}"));
+    }
+    let out = result?;
     if out.status == Some(0) {
         return Ok(FetchOutcome::Fetched);
     }
@@ -325,6 +339,14 @@ pub fn has_change_id(body: &str) -> bool {
 /// Runs `git push <remote> <refspec>` in the repository.
 pub fn push(repo: &str, remote: &str, refspec: &str) -> Result<ProcessOutput, Error> {
     git(repo, &["push", remote, refspec])
+}
+
+/// The command for `git -C <repo> push <remote> <refspec>`, used to start the
+/// push as a kept-running child behind a detached task (API 1.26) so a slow
+/// network push is no longer bound by the host's 60 s single-call budget.
+#[cfg_attr(test, allow(dead_code))]
+pub fn push_command(repo: &str, remote: &str, refspec: &str) -> Command {
+    Command::new("git").args(["-C", repo, "push", remote, refspec])
 }
 
 /// Result of the one-click HEAD amend that lets the commit-msg hook add a

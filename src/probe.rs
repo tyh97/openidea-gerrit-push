@@ -261,7 +261,7 @@ pub const MIN_PROBE_STEP_MS: u32 = 300;
 fn is_probe_timeout(err: &str) -> bool {
     // `ls_remote` wraps the runner error (`git ls-remote failed: timed out after …`),
     // so match anywhere in the message rather than only its start.
-    err.contains("timed out after")
+    err.contains("timed out after") || err.contains("call budget exhausted")
 }
 
 /// Runs one probe command with a hard timeout. Outside tests the host child
@@ -287,6 +287,15 @@ fn collect_probe_output(
     child: &host::Child,
     timeout_ms: u32,
 ) -> Result<openidea_plugin::ProcessOutput, String> {
+    // API 1.26 call budget: clamp the probe timeout to what this host call has
+    // left, keeping a reserve to return and cache the answer. A probe that
+    // cannot finish inside the call becomes a budget cut instead of a trap.
+    let call_left = crate::jobs::work_budget_ms();
+    let timeout_ms = timeout_ms.min(call_left);
+    if timeout_ms < 50 {
+        let _ = child.kill();
+        return Err(format!("call budget exhausted ({} ms left)", crate::jobs::call_budget_ms()));
+    }
     let started = crate::git::process_now_ms();
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -446,7 +455,7 @@ fn ls_remote_probe(repo: &str, url: &str, budget_ms: u32) -> Detection {
 /// A budget below `MIN_PROBE_STEP_MS` skips every probe process and answers
 /// `Unknown`.
 pub fn detect_with_budget(repo: &str, url: &str, budget_ms: u32) -> Detection {
-    let budget_ms = budget_ms.min(PROBE_BUDGET_MS);
+    let budget_ms = budget_ms.min(PROBE_BUDGET_MS).min(crate::jobs::work_budget_ms());
     let url = url.trim();
     let safe_url = redact_url(url);
     if url.is_empty() || is_local_remote(url) {
@@ -582,6 +591,9 @@ mod tests {
         assert!(is_probe_timeout("timed out after 6000 ms"));
         // This is the shape `ls_remote_probe` actually sees once `ls_remote` wraps it.
         assert!(is_probe_timeout("git ls-remote failed: timed out after 2000 ms"));
+        // A probe cut short by the API 1.26 call budget is a budget cut too,
+        // so its Unknown answer is not cached as a failed probe.
+        assert!(is_probe_timeout("git ls-remote failed: call budget exhausted (40 ms left)"));
         assert!(!is_probe_timeout("spawn failed: permission denied"));
         assert!(!is_probe_timeout("git ls-remote exit Some(128): fatal: Authentication failed"));
         assert!(!is_probe_timeout(""));
@@ -601,6 +613,19 @@ mod tests {
         let builtin = detect_with_budget("/work/proj", "https://github.com/u/p.git", 0);
         assert_eq!(builtin.kind, RemoteKind::NotGerrit);
         assert!(!builtin.budget_exhausted);
+    }
+
+    #[test]
+    fn a_nearly_spent_call_budget_skips_probing() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["process:git", "process:ssh"]);
+        host.set_call_budget(Some(50), 60);
+        let d = detect_with_budget("/work/proj", "https://git.example.com/u/p.git", 6_000);
+        assert_eq!(d.kind, RemoteKind::Unknown);
+        assert_eq!(d.evidence, "probe-budget-exhausted");
+        assert!(d.budget_exhausted);
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
     }
 
     #[test]

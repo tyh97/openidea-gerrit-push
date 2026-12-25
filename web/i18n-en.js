@@ -193,6 +193,14 @@
     "will_commit_files_then_push": "Will commit {count} files{together}, then push to {remote} · {dest}",
     "will_push_commits": "Will push {count} commits to {remote} · {dest}",
     "wip_wip_draft": "WIP (%wip, draft)",
-    "working_tree_has_uncommitted_changes_they_will": "The working tree has {count} uncommitted changes; they will not be pushed, only committed content is pushed."
+    "working_tree_has_uncommitted_changes_they_will": "The working tree has {count} uncommitted changes; they will not be pushed, only committed content is pushed.",
+    "program_git_changed_ui": "The Git executable changed after approval and must be re-approved: confirm Git again in Settings › Plugins › Gerrit Push › Permissions.",
+    "program_git_not_approved_ui": "The Git grant is not approved yet (no executable was found when granted): use the button below to confirm it now, or re-approve in Settings › Plugins › Gerrit Push › Permissions.",
+    "program_git_not_granted_ui": "The process:git permission is not granted: allow it in Settings › Plugins › Gerrit Push › Permissions, then refresh.",
+    "program_reapprove_git": "Re-approve Git…",
+    "program_reapprove_ssh": "Re-approve SSH…",
+    "program_ssh_changed_ui": "The SSH executable changed after approval: re-approve it in Settings › Plugins › Gerrit Push › Permissions (pushing is unaffected, but server-side precheck is unavailable).",
+    "program_ssh_not_approved_ui": "The SSH grant is not approved yet (no ssh executable was found when granted): use the button below to confirm it now, or re-approve in Settings › Plugins › Gerrit Push › Permissions.",
+    "program_ssh_not_granted_ui": "SSH (process:ssh) is not granted, so server-side precheck is unavailable (pushing is unaffected). Allow it in Settings › Plugins › Gerrit Push › Permissions."
   };
 })();

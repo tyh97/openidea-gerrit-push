@@ -224,5 +224,20 @@
   "unsafe_change_path_amend_was_refused": "Unsafe change path; the amend was refused: {old}",
   "unsafe_change_path_amend_was_refused_2": "Unsafe change path; the amend was refused: {p0}",
   "was_renamed_copied_but_head_has_no_such": "`{rel}` was renamed/copied from `{old_rel}`, but HEAD has no such old path, so the checked change blocks cannot be committed; commit natively first, then push to Gerrit.",
-  "worktree_has_no_tracked_changes_fold_head_untracked": "The worktree has no tracked changes to fold into HEAD; untracked files are never folded in — use \"Commit and Push Gerrit…\" when needed."
+  "worktree_has_no_tracked_changes_fold_head_untracked": "The worktree has no tracked changes to fold into HEAD; untracked files are never folded in — use \"Commit and Push Gerrit…\" when needed.",
+  "amended_but_push_cancelled": "Amended {short}, but the push was cancelled.",
+  "call_budget_too_low": "Not enough host call budget left ({ms} ms); this operation was skipped, please retry.",
+  "committed_but_push_cancelled": "Committed {short}, but the push was cancelled.",
+  "program_approve_cancelled": "Re-approval cancelled.",
+  "program_approve_failed": "Re-approval failed: {e}",
+  "program_approve_missing": "Could not find the {program} executable: make sure it is installed and on PATH, then retry.",
+  "program_approve_succeeded": "Re-approved the {program} executable.",
+  "program_git_changed": "The Git executable changed after it was approved: re-approve it in Settings › Plugins › Gerrit Push › Permissions.",
+  "program_git_not_approved": "The Git grant is not approved yet (no executable was found when it was granted): click \"Re-approve Git…\" in the push window, or re-approve it in Settings › Plugins › Gerrit Push › Permissions.",
+  "program_git_not_granted": "Cannot run git: the process:git permission is not granted. Allow it in Settings › Plugins › Gerrit Push › Permissions and try again.",
+  "program_ssh_changed": "The SSH executable changed after it was approved: re-approve it in Settings › Plugins › Gerrit Push › Permissions (pushing is unaffected, but server-side precheck is unavailable).",
+  "program_ssh_not_approved": "The SSH grant is not approved yet (no ssh executable was found when it was granted): click \"Re-approve SSH…\" in the push window, or re-approve it in Settings › Plugins › Gerrit Push › Permissions.",
+  "program_ssh_not_granted": "process:ssh is not granted: server-side precheck and restore are unavailable (pushing is unaffected). Allow it in Settings › Plugins › Gerrit Push › Permissions.",
+  "push_cancelled": "Push cancelled.",
+  "ssh_command_timed_out": "SSH command timed out or the host call budget ran out: {e}"
 }

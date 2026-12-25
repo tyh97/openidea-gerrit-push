@@ -194,6 +194,14 @@
     "will_commit_files_then_push": "将先提交 {count} 个文件{together} 一起推送到 {remote} · {dest}",
     "will_push_commits": "将推送 {count} 个提交到 {remote} · {dest}",
     "wip_wip_draft": "WIP（%wip，草稿）",
-    "working_tree_has_uncommitted_changes_they_will": "工作区有 {count} 项未提交的改动，它们不会被推送；只会推送已提交的内容。"
+    "working_tree_has_uncommitted_changes_they_will": "工作区有 {count} 项未提交的改动，它们不会被推送；只会推送已提交的内容。",
+    "program_git_changed_ui": "Git 可执行文件在授权后发生变化，需要重新授权：请到 设置 › 插件 › Gerrit Push › 权限 里重新确认 Git。",
+    "program_git_not_approved_ui": "Git 授权尚未确认（授权时未找到可执行文件）：点击下方按钮重新确认，或到 设置 › 插件 › Gerrit Push › 权限 里重新授权。",
+    "program_git_not_granted_ui": "git 调用权限（process:git）未授权：请在 设置 › 插件 › Gerrit Push › 权限 中允许后点击刷新重试。",
+    "program_reapprove_git": "重新授权 Git…",
+    "program_reapprove_ssh": "重新授权 SSH…",
+    "program_ssh_changed_ui": "SSH 可执行文件在授权后发生变化：请到 设置 › 插件 › Gerrit Push › 权限 里重新授权（不影响推送，但服务端预检不可用）。",
+    "program_ssh_not_approved_ui": "SSH 授权尚未确认（授权时未找到 ssh 可执行文件）：点击下方按钮重新确认，或到 设置 › 插件 › Gerrit Push › 权限 里重新授权。",
+    "program_ssh_not_granted_ui": "未授权 SSH（process:ssh），服务端预检不可用（不影响推送）。可在 设置 › 插件 › Gerrit Push › 权限 中允许。"
   };
 })();

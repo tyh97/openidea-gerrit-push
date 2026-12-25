@@ -20,10 +20,11 @@
 - **反馈与通知**：展示 Git 原始输出并提取 Change 链接；常见失败给出中文 / 英文提示；成功后 IDE 通知可一键打开 / 复制 Change 链接。
 - **状态栏入口**：`Gerrit ⇡ N` 显示当前分支领先远端的提交数（多个项目窗口各自统计），点击打开推送窗口；已知非 Gerrit 远端（内置的 GitHub / GitLab 等公网域名，或 SSH 明确回答非 Gerrit 的远端）显示 `Gerrit ⚠` 并禁推；`git ls-remote` 只能证明远端是 Gerrit——只见普通分支时保持 `Gerrit ?` 而不阻断（新建的 Gerrit 项目首次推送就是这种情况）；探测失败同样显示 `Gerrit ?` 且不阻断推送；探测有总时长预算，不可达的远端不会拖住状态栏；在窗口里切到非 Gerrit 远端会显示禁推原因且不会把它记成默认远端。
 - **偏好与语言**：记住仓库 / 远端 / 审核人 / 抄送人 / Topic / Hashtags / 推送状态；界面支持中 / 英文，默认跟随 OpenIDEA 界面语言。
+ - **长推送与可执行文件授权**：网络推送运行在宿主后台任务中（可在状态栏进度处取消），不再受单次调用预算限制；打开窗口和推送 / 预检前会检查 git / ssh 的可执行文件授权状态，授权未确认时可在窗口顶部直接重新授权，可执行文件在授权后变化时给出明确提示。
 
 ## 环境要求
 
-- OpenIDEA 0.1.62+（插件 API `^1.25`）。
+ - OpenIDEA 0.1.63+（插件 API `^1.26`）。
 - 本机 `git` 可用且具备推送 Gerrit 的凭据（SSH Key / credential helper）；Gerrit 允许 `refs/for/<branch>` 推送。
 
 ## 安装
@@ -69,12 +70,15 @@ Topic / Hashtags 的不安全字符按 UTF-8 做 `%XX` 转义；目标分支可�
 
 插件不直接访问网络、不读写项目文件；Git 操作（含自动 fetch）走本机 git，预检 / 恢复走本机 ssh，凭据沿用系统配置。
 
+插件 API 1.26 起会在打开窗口与推送 / 预检前用 `process.program_state` 检查 `git` / `ssh` 的可执行文件授权：未授权（not-granted）、授权时未找到可执行文件（not-approved）或可执行文件在授权后变化（changed）时，窗口顶部会显示原因；not-approved 可直接点「重新授权 Git…」/「重新授权 SSH…」调用宿主确认，changed 需要到 **Settings › Plugins › Gerrit Push › Permissions** 重新授权。
+
 ## 已知限制
 
 - Change-Id 依赖仓库的 `commit-msg` 钩子；未安装时推送会被 Gerrit 拒绝，窗口给出安装命令。
 - 一步提交并推送不经过 IDE 提交前检查与提交选项（作者 / 日期 / Sign-off / 钩子开关），始终运行 Git 钩子、用系统 Git 身份；仅支持单仓库。
 - Amend 并更新补丁集只处理 HEAD 与已跟踪文件；detached HEAD、merge / cherry-pick / rebase / revert 进行中、「推送至此」选在更早提交时不提供。
-- 单次推送约 60 秒宿主预算上限，超大仓库 / 慢网络可能超时；窗口为模态对话框，不能同时开多个。
+ - 网络 `git push` 在宿主后台任务（`tasks.begin-detached` + 子进程轮询）中执行，可超过单次调用的 60 秒预算，可在状态栏进度处取消；关闭项目窗口会终止正在进行的推送。提交 / Amend 的本地 Git 钩子阶段仍在单次调用预算内（进度会续期，单个钩子极慢时仍可能超时）。窗口为模态对话框，不能同时开多个。
+ - 自动 fetch 与每次 SSH 预检 / 恢复子进程有超时上限（fetch 20 秒、单次 ssh 12 秒），并受当前调用剩余时间预算约束；超时会降级为提示 / 不可用，不会拖垮插件实例。
 
 ## 开发
 
@@ -86,7 +90,7 @@ pwsh scripts/release.ps1         # 构建 wasm + 打包 .oiplugin
 
 - `scripts/release.ps1` 只构建与打包，不改版本号、不自动提交；升版本需同步 `plugin.toml`、`Cargo.toml` 与 `Cargo.lock` 后重跑。
 - 装有 `openidea-plugin` CLI 时可用 `openidea-plugin build / link / check` 校验清单。
-- SDK vendored 于 `vendor/openidea-plugin`（`l0ng-ai/openidea` 标签 `v0.1.62`）；升级时替换并同步 `engines.openidea`。
+ - SDK vendored 于 `vendor/openidea-plugin`（`l0ng-ai/openidea` 标签 `v0.1.63`）；升级时替换并同步 `engines.openidea`。
 - 页面与插件通过带 `op` 的 JSON 消息通信，协议见 `src/lib.rs` 的 `handle_message`；文案目录在 `i18n/`（后端）与 `web/i18n-*.js`（前端），清单中文映射在 `locales/`。
 
 ## 故障排查
@@ -99,6 +103,7 @@ pwsh scripts/release.ps1         # 构建 wasm + 打包 .oiplugin
 | `no new changes` | 内容与已有 Change 相同，修改后重试 |
 | `change … closed` | 处理页恢复 Change 或换新 Change-Id；也可网页 Restore 后重新预检 |
 | 服务端预检不可用 | 允许 `process:ssh` 并确认 ssh 可用、远端为 SSH 地址；不影响推送 |
+ | 窗口顶部提示 Git / SSH 授权未确认或已变化 | 授权未确认（授权时未找到可执行文件）时点顶部「重新授权 Git…」/「重新授权 SSH…」；提示可执行文件已变化时到 设置 › 插件 › Gerrit Push › 权限 重新授权；process:git 未授权则先允许该权限 |
 | 页脚「必填项未填写」 | 补齐字段，或在设置 › 评审必填项 取消勾选 |
 | 目标分支列表缺分支 | `git fetch <remote>` 后重试，或手填分支名 |
 

@@ -7,6 +7,12 @@
 use openidea_plugin::{host, LogLevel};
 use serde::Serialize;
 
+/// Hard cap for one `ssh ... gerrit query/review` call. A stalled handshake or
+/// unreachable server must not exhaust the host call budget; the precheck
+/// renews its task per 25-Change batch, so even four stalled batches stay
+/// inside one 60 s budget.
+const SSH_TIMEOUT_MS: u32 = 12_000;
+
 /// SSH coordinates of a Gerrit remote: `ssh://[user@]host[:port]/path` or the
 /// scp-like `[user@]host:path`. HTTP(S) remotes yield `None` (no SSH channel).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,7 +263,10 @@ fn ssh_run(target: &SshTarget, gerrit_args: &[String]) -> Result<String, String>
         return Err(t!("ssh_command_contains_control_characters_refused"));
     }
     let started = crate::git::process_now_ms();
-    let result = host::run_process("ssh", &argv, None);
+    // SSH can wait on an unreachable server or a stalled handshake: cap every
+    // command at SSH_TIMEOUT_MS and clamp it to the remaining call budget.
+    let cmd = host::Command::new("ssh").args(argv);
+    let result = crate::jobs::run_bounded(&cmd, None, SSH_TIMEOUT_MS);
     let ms = crate::git::process_now_ms().saturating_sub(started);
     match &result {
         Ok(_) if ms >= 1_000 => host::log(LogLevel::Warn, &format!("slow host process: ssh {} ms={ms}", gerrit_args.join(" "))),
@@ -275,6 +284,9 @@ fn ssh_run(target: &SshTarget, gerrit_args: &[String]) -> Result<String, String>
                     .unwrap_or_else(|| t!("unknown_reason")),
             );
             Err(t!("gerrit_ssh_command_failed", detail = detail))
+        }
+        Err(e) if e.starts_with("timed out after") || e.starts_with("call budget exhausted") => {
+            Err(t!("ssh_command_timed_out", e = e))
         }
         Err(e) => Err(t!("cannot_run_ssh_requires_process_ssh_permission_local", e = e)),
     }

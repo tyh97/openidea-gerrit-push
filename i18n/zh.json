@@ -224,5 +224,20 @@
   "unsafe_change_path_amend_was_refused": "改动路径不安全，已拒绝 amend：{old}",
   "unsafe_change_path_amend_was_refused_2": "改动路径不安全，已拒绝 amend：{p0}",
   "was_renamed_copied_but_head_has_no_such": "`{rel}` 由 `{old_rel}` 重命名/复制而来，但 HEAD 中没有该旧路径，无法按勾选的改动块构造提交；请改用原生提交后再推送 Gerrit。",
-  "worktree_has_no_tracked_changes_fold_head_untracked": "工作区没有已跟踪文件的改动可并入 HEAD；未跟踪的新文件不会并入，需要时请用「提交并推送 Gerrit…」。"
+  "worktree_has_no_tracked_changes_fold_head_untracked": "工作区没有已跟踪文件的改动可并入 HEAD；未跟踪的新文件不会并入，需要时请用「提交并推送 Gerrit…」。",
+  "amended_but_push_cancelled": "已 Amend {short}，但推送已取消。",
+  "call_budget_too_low": "宿主调用时间预算不足（剩余 {ms} ms），已跳过本次操作，请稍后重试。",
+  "committed_but_push_cancelled": "已提交 {short}，但推送已取消。",
+  "program_approve_cancelled": "已取消重新授权。",
+  "program_approve_failed": "重新授权失败：{e}",
+  "program_approve_missing": "找不到 {program} 可执行文件：请确认已安装并在 PATH 中，然后重试。",
+  "program_approve_succeeded": "已重新授权 {program} 可执行文件。",
+  "program_git_changed": "Git 可执行文件在授权后发生了变化：请在 设置 › 插件 › Gerrit Push › 权限 中重新授权。",
+  "program_git_not_approved": "Git 授权尚未确认（授权时未找到可执行文件）：请点击推送窗口里的「重新授权 Git…」，或在 设置 › 插件 › Gerrit Push › 权限 中重新授权。",
+  "program_git_not_granted": "无法调用 git：process:git 权限未授权。请在 设置 › 插件 › Gerrit Push › 权限 中允许后重试。",
+  "program_ssh_changed": "SSH 可执行文件在授权后发生了变化：请在 设置 › 插件 › Gerrit Push › 权限 中重新授权（不影响推送，但服务端预检不可用）。",
+  "program_ssh_not_approved": "SSH 授权尚未确认（授权时未找到 ssh 可执行文件）：请点击推送窗口里的「重新授权 SSH…」，或在 设置 › 插件 › Gerrit Push › 权限 中重新授权。",
+  "program_ssh_not_granted": "未授权 process:ssh：服务端预检与恢复不可用（不影响推送）。可在 设置 › 插件 › Gerrit Push › 权限 中允许。",
+  "push_cancelled": "已取消推送。",
+  "ssh_command_timed_out": "ssh 执行超时或宿主调用预算不足：{e}"
 }

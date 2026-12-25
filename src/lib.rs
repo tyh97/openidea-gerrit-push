@@ -6,6 +6,7 @@
 mod i18n;
 mod gerrit;
 mod git;
+mod jobs;
 mod precheck;
 mod probe;
 
@@ -15,7 +16,7 @@ use probe::RemoteKind;
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
     CommitDraft, Context, Error, Event, EventKind, Invocation, LogLevel, NotificationAction, NotificationLevel, Plugin,
-    StatusItem, host, register_plugin,
+    ProgramState, StatusItem, Task, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -59,6 +60,11 @@ const FETCH_DEDUPE_MS: u64 = 5_000;
 /// long: an unreachable remote must not turn every precheck/refresh into
 /// another full connect timeout.
 const FETCH_FAILURE_COOLDOWN_MS: u64 = 60_000;
+/// Timer id prefix for detached long jobs (push child polling).
+const JOB_TIMER_PREFIX: &str = "gerrit-job-";
+/// Smallest call budget left before a blocking local step is refused instead
+/// of letting the host interrupt the call mid-way.
+const CALL_BUDGET_MIN_STEP_MS: u32 = jobs::MIN_STEP_BUDGET_MS;
 
 /// One project's computed status bar item plus the facts behind it.
 struct ComputedStatus {
@@ -186,6 +192,8 @@ struct State {
     /// Tracked worktree changes the amend-and-push flow can fold into HEAD
     /// (push mode only; `None` when the tree is clean or in commit mode).
     worktree: Option<WorktreeView>,
+    /// Executable approval state of git / ssh for this project (API 1.26).
+    programs: ProgramStates,
     missing_change_ids: Vec<String>,
     hook_hint: String,
     /// Known non-Gerrit remote (GitHub/GitLab…): push is refused with this reason.
@@ -300,6 +308,66 @@ struct PushResult {
     amended: bool,
 }
 
+/// Executable approval state of the programs the plugin invokes (API 1.26
+/// `process.program-state`): `ready`, `not-granted`, `not-approved` or `changed`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgramStates {
+    git: String,
+    ssh: String,
+}
+
+/// Flow-specific data kept until a detached push job finishes.
+enum PushFlowKind {
+    Push {
+        new_id: bool,
+        new_id_hash: Option<String>,
+    },
+    CommitPush {
+        short: String,
+        commit_output: String,
+        warning: Option<String>,
+        hash: String,
+    },
+    AmendPush {
+        new_id_flow: bool,
+        short: String,
+        amend_output: String,
+        warning: Option<String>,
+        file_count: usize,
+        hash: String,
+    },
+}
+
+/// Everything needed to build the final PushResult after the async push ends.
+struct PushFlowMeta {
+    req_id: u64,
+    form: PushForm,
+    repo: String,
+    remote: String,
+    branch: String,
+    /// Commit-ish pushed as the source side of the refspec (`HEAD` or a tip).
+    source: String,
+    destination: String,
+    spec: String,
+    command: String,
+    started: u64,
+    flow: PushFlowKind,
+}
+
+/// One push whose `git push` child runs behind a detached task (API 1.26) and
+/// is polled by timer events, so a slow network push can exceed the host's
+/// 60 s single-call budget.
+struct PushJob {
+    job_id: String,
+    timer_id: String,
+    task: Task,
+    process: jobs::ChildProc,
+    meta: PushFlowMeta,
+    window_key: Option<String>,
+    cancel_requested: bool,
+}
+
 #[derive(Default)]
 struct GerritPush {
     prefs: Option<Prefs>,
@@ -331,6 +399,13 @@ struct GerritPush {
     /// is not immediately retried by the next precheck; a failed fetch backs off
     /// much longer than a successful one.
     last_fetch: Option<(String, u64, Option<FetchNote>)>,
+    /// Detached push jobs currently running behind poll timers.
+    push_jobs: Vec<PushJob>,
+    /// Monotonic id source for detached job ids and their poll timers.
+    next_job_seq: u64,
+    /// Set by the push flow when the git push now runs as a detached job, so
+    /// the message handler skips posting and notifying a placeholder result.
+    launch_deferred: bool,
 }
 
 fn now_ms() -> u64 {
@@ -372,6 +447,51 @@ fn post(payload: serde_json::Value) {
     }
 }
 
+/// Visible title of the detached task for one push flow; the same titles the
+/// blocking implementation used before the push became a detached job.
+fn push_job_title(flow: &PushFlowKind) -> &'static str {
+    match flow {
+        PushFlowKind::Push { .. } => "Gerrit Push",
+        PushFlowKind::CommitPush { .. } => "Commit & Push to Gerrit",
+        PushFlowKind::AmendPush { .. } => "Amend & Push to Gerrit",
+    }
+}
+
+/// Starts the `git push` child. Test builds drive the mock host's blocking
+/// runner (its kept-running child cannot carry scripted output); production
+/// starts a real child that the poll timer watches across calls.
+#[cfg(test)]
+fn start_push_process(meta: &PushFlowMeta) -> Result<jobs::Started, String> {
+    let out = git::push(&meta.repo, &meta.remote, &meta.spec).map_err(|e| e.to_string());
+    Ok(jobs::Started::Done(out))
+}
+
+#[cfg(not(test))]
+fn start_push_process(meta: &PushFlowMeta) -> Result<jobs::Started, String> {
+    let cmd = git::push_command(&meta.repo, &meta.remote, &meta.spec);
+    Ok(jobs::Started::Running(jobs::ChildProc::spawn(&cmd, None)?))
+}
+
+/// Posts one final push result to the dialog and raises its notification.
+fn deliver_push_result(result: &PushResult) {
+    if let Ok(v) = serde_json::to_value(result) {
+        post(v);
+    }
+    notify_push_result(result);
+}
+
+/// Joins a command's trimmed output with an optional warning note.
+fn join_output_warning(output: &str, warning: &Option<String>) -> String {
+    let mut combined = output.trim().to_string();
+    if let Some(warning) = warning {
+        if !combined.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(warning);
+    }
+    combined
+}
+
 /// The calling window's project root key (`None` for windowless calls).
 fn invocation_window_key(ctx: &Invocation) -> Option<String> {
     project_window_key(ctx.project().as_ref())
@@ -384,7 +504,86 @@ fn project_window_key(project: Option<&openidea_plugin::Project>) -> Option<Stri
     (!key.is_empty()).then_some(key)
 }
 
+/// Stable JSON value of one executable approval state.
+fn program_state_name(state: ProgramState) -> &'static str {
+    match state {
+        ProgramState::Ready => "ready",
+        ProgramState::NotGranted => "not-granted",
+        ProgramState::NotApproved => "not-approved",
+        ProgramState::Changed => "changed",
+    }
+}
+
+/// User-facing explanation when git cannot be run in its current grant state.
+fn git_blocked_message(state: ProgramState) -> String {
+    match state {
+        ProgramState::Ready => String::new(),
+        ProgramState::NotGranted => t!("program_git_not_granted"),
+        ProgramState::NotApproved => t!("program_git_not_approved"),
+        ProgramState::Changed => t!("program_git_changed"),
+    }
+}
+
+/// User-facing explanation when the SSH channel cannot be used in its current
+/// grant state.
+fn ssh_blocked_message(state: ProgramState) -> String {
+    match state {
+        ProgramState::Ready => String::new(),
+        ProgramState::NotGranted => t!("program_ssh_not_granted"),
+        ProgramState::NotApproved => t!("program_ssh_not_approved"),
+        ProgramState::Changed => t!("program_ssh_changed"),
+    }
+}
+
 impl GerritPush {
+    /// Approval state of the git and ssh executables for the calling project.
+    fn programs(&self, ctx: &Invocation) -> ProgramStates {
+        let project = ctx.project();
+        let git = host::program_state("git", project.as_ref()).unwrap_or(ProgramState::NotGranted);
+        let ssh = host::program_state("ssh", project.as_ref()).unwrap_or(ProgramState::NotGranted);
+        ProgramStates { git: program_state_name(git).into(), ssh: program_state_name(ssh).into() }
+    }
+
+    fn git_program_state(&self, ctx: &Invocation) -> ProgramState {
+        host::program_state("git", ctx.project().as_ref()).unwrap_or(ProgramState::NotGranted)
+    }
+
+    fn ssh_program_state(&self, ctx: &Invocation) -> ProgramState {
+        host::program_state("ssh", ctx.project().as_ref()).unwrap_or(ProgramState::NotGranted)
+    }
+
+    /// Refuses a git operation before spawning anything when the git grant is
+    /// missing, unapproved or stale after an executable change (API 1.26).
+    fn ensure_git_ready(&self, ctx: &Invocation) -> Result<(), String> {
+        let state = self.git_program_state(ctx);
+        if state == ProgramState::Ready { Ok(()) } else { Err(git_blocked_message(state)) }
+    }
+
+    /// Localized reason why the SSH channel cannot be used, when its program
+    /// grant is not ready (None when ssh is ready).
+    fn ssh_blocked_reason(&self, ctx: &Invocation) -> Option<String> {
+        let state = self.ssh_program_state(ctx);
+        if state == ProgramState::Ready { None } else { Some(ssh_blocked_message(state)) }
+    }
+
+    /// Refuses a blocking operation when the current host call has too little
+    /// budget left, instead of letting the host interrupt the instance.
+    fn ensure_call_budget(&self) -> Result<(), String> {
+        let left = jobs::call_budget_ms();
+        if left < CALL_BUDGET_MIN_STEP_MS {
+            Err(t!("call_budget_too_low", ms = left))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Borrows the host's 60 s background budget for this call by starting a
+    /// task and dropping it at once, so no progress bar stays behind.
+    fn borrow_background_budget(title: &str) {
+        let task = host::begin_task(title, false);
+        drop(task);
+    }
+
     fn prefs(&mut self) -> Prefs {
         if self.prefs.is_none() {
             let loaded = host::storage::get(PREFS_KEY)
@@ -500,6 +699,9 @@ impl GerritPush {
         if !allow_probe {
             return RemoteKind::Unknown;
         }
+        // API 1.26 call budget: never probe past what the current host call has
+        // left (with a reserve for returning), even when the caller allowed more.
+        let budget_ms = budget_ms.min(jobs::work_budget_ms());
         if budget_ms < probe::MIN_PROBE_STEP_MS {
             host::log(
                 LogLevel::Info,
@@ -575,6 +777,10 @@ impl GerritPush {
         }
         let safe = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control());
         if !safe(remote) || !safe(branch) {
+            return None;
+        }
+        if !jobs::has_budget_for(500) {
+            host::log(LogLevel::Warn, &format!("auto-fetch skipped: call budget {} ms too low", jobs::call_budget_ms()));
             return None;
         }
         let key = format!("{}|{}|{}", root_key(repo), remote, branch);
@@ -686,6 +892,15 @@ impl GerritPush {
             let item = plain_item(&t!("shows_unpushed_commit_count_after_project_opens_click"));
             return ComputedStatus { item, ahead: None, blocked: false };
         };
+        // API 1.26 call budget: when the current call is nearly spent, skip the
+        // git reads and probing entirely and publish a neutral item instead of
+        // risking the host interrupting the call (and killing the instance).
+        let left = jobs::call_budget_ms();
+        if left < 500 {
+            host::log(LogLevel::Warn, &format!("compute_status skipped: call budget {left} ms"));
+            let item = plain_item(&t!("click_open_gerrit_push_window"));
+            return ComputedStatus { item, ahead: None, blocked: false };
+        }
         // update_status_item borrows the 60 s call budget with a task it drops
         // at once, so here we only do local reads on host-cached data.
         // The host's mapped roots are already cached: no git rev-parse
@@ -915,10 +1130,17 @@ impl GerritPush {
         state.lang = i18n::web_lang().into();
         state.precheck_enabled = host::setting_bool("precheck").unwrap_or(true);
         state.required = self.required_fields();
+        state.programs = self.programs(ctx);
         let Some(project) = ctx.project() else {
             state.fatal = Some(t!("no_project_open_so_git_repositories_cannot_be"));
             return state;
         };
+        // API 1.26 call budget: refuse before spawning git when this call has
+        // almost no time left; the page shows the localized reason with Retry.
+        if !jobs::has_budget_for(CALL_BUDGET_MIN_STEP_MS) {
+            state.fatal = Some(t!("call_budget_too_low", ms = jobs::call_budget_ms()));
+            return state;
+        }
         state.project_root = project.root().unwrap_or_default();
         state.repos = discover_repos(&project, &state.project_root);
         if state.repos.is_empty() {
@@ -963,7 +1185,8 @@ impl GerritPush {
         }
         // Opening or refreshing the dialog may probe, but only within a bounded
         // budget shared by every candidate remote.
-        let deadline = now_ms() + u64::from(probe::DIALOG_PROBE_BUDGET_MS);
+        let probe_allowance = probe::DIALOG_PROBE_BUDGET_MS.min(jobs::work_budget_ms());
+        let deadline = now_ms() + u64::from(probe_allowance);
         let left = |deadline: u64| -> u32 {
             deadline.saturating_sub(now_ms()).min(u64::from(probe::PROBE_BUDGET_MS)) as u32
         };
@@ -1107,7 +1330,11 @@ impl GerritPush {
             }
             "push" => {
                 let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                self.launch_deferred = false;
                 let resp = self.push_response(&req, ctx);
+                if self.launch_deferred {
+                    return;
+                }
                 if let Ok(v) = serde_json::to_value(&resp) {
                     post(v);
                 }
@@ -1115,7 +1342,11 @@ impl GerritPush {
             }
             "commit-push" => {
                 let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                self.launch_deferred = false;
                 let resp = self.commit_push_response(&req, ctx);
+                if self.launch_deferred {
+                    return;
+                }
                 if let Ok(v) = serde_json::to_value(&resp) {
                     post(v);
                 }
@@ -1129,11 +1360,40 @@ impl GerritPush {
             }
             "amend-push" => {
                 let req: PushReq = serde_json::from_value(value).unwrap_or_default();
+                self.launch_deferred = false;
                 let resp = self.amend_push_response(&req, ctx);
+                if self.launch_deferred {
+                    return;
+                }
                 if let Ok(v) = serde_json::to_value(&resp) {
                     post(v);
                 }
                 notify_push_result(&resp);
+            }
+            "approve-program" => {
+                // API 1.26: re-confirm the executable now on PATH for a grant
+                // that was approved before the program was installed. Called
+                // from the dialog's user action (window context).
+                let program = value.get("program").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let (ok, message) = if !matches!(program.as_str(), "git" | "ssh") {
+                    (false, t!("program_approve_failed", e = program.clone()))
+                } else {
+                    match host::approve_program(&program) {
+                        Ok(ProgramState::Ready) => (true, t!("program_approve_succeeded", program = program)),
+                        Ok(other) => (false, t!("program_approve_failed", e = program_state_name(other))),
+                        Err(Error::Cancelled) => (false, t!("program_approve_cancelled")),
+                        Err(Error::NotFound(_)) => (false, t!("program_approve_missing", program = program)),
+                        Err(e) => (false, t!("program_approve_failed", e = e)),
+                    }
+                };
+                let programs = self.programs(ctx);
+                post(serde_json::json!({
+                    "op": "program-result",
+                    "program": program,
+                    "ok": ok,
+                    "message": message,
+                    "programs": programs,
+                }));
             }
             "copy" => {
                 // The page cannot reach the system clipboard from its sandboxed
@@ -1158,6 +1418,7 @@ impl GerritPush {
         if !missing.is_empty() {
             return failed_result(req.id, required_gate_message(&missing), String::new(), None, None, started);
         }
+        Self::borrow_background_budget("Gerrit Push");
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return failed_result(req.id, e, String::new(), None, None, started),
@@ -1176,6 +1437,12 @@ impl GerritPush {
         }
         if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
             return failed_result(req.id, t!("invalid_remote_name"), String::new(), None, None, started);
+        }
+        if let Err(message) = self.ensure_git_ready(ctx) {
+            return failed_result(req.id, message, String::new(), None, None, started);
+        }
+        if let Err(message) = self.ensure_call_budget() {
+            return failed_result(req.id, message, String::new(), None, None, started);
         }
         let Some(project) = ctx.project() else {
             return failed_result(req.id, t!("no_project_open"), String::new(), None, None, started);
@@ -1297,6 +1564,9 @@ impl GerritPush {
                 );
             };
             let url = remote_url_of(&remotes, &remote);
+            if let Some(reason) = self.ssh_blocked_reason(ctx) {
+                return failed_result(req.id, reason, String::new(), None, None, started);
+            }
             let task = host::begin_task(&t!("restore_gerrit_change"), true);
             task.report(0, Some(2), Some(&t!("querying_restoring_change")));
             let result = match precheck::query_changes(&url, std::slice::from_ref(&cid), &mut |_| true) {
@@ -1347,57 +1617,20 @@ impl GerritPush {
         let source = if new_id_hash.is_some() { "HEAD".to_string() } else { tip.clone().unwrap_or_else(|| "HEAD".to_string()) };
         let spec = gerrit::refspec(&source, &built.destination);
         let command = gerrit::command_preview(&remote, &source, &built.destination);
-        let destination = Some(built.destination.clone());
-        let task = host::begin_task("Gerrit Push", false);
-        task.report(0, Some(1), Some(&t!("pushing_gerrit")));
-        let outcome = git::push(&repo, &remote, &spec);
-        task.report(1, Some(1), Some(&t!("push_finished")));
-        drop(task);
-        self.save_prefs_from_form(form);
-        self.update_status_item(ctx);
-        match outcome {
-            Ok(out) => {
-                let ok = out.status == Some(0);
-                let output = compose_output(&out.stdout, &out.stderr);
-                let links = extract_links(&output);
-                let error = if ok { None } else { Some(friendly_error(&output)) };
-                if !ok {
-                    maybe_post_closed_change(req.id, &repo, &remote, &source, &output, &built.branch);
-                }
-                let summary = if ok {
-                    if new_id_hash.is_some() {
-                        t!("rewrote_change_id_pushed_new_change")
-                    } else if links.is_empty() {
-                        t!("push_finished")
-                    } else {
-                        t!("pushed_successfully_created_updated_change_s", p0 = links.len())
-                    }
-                } else {
-                    error.clone().unwrap_or_else(|| t!("push_failed"))
-                };
-                PushResult {
-                    op: "push-result",
-                    id: req.id,
-                    ok,
-                    error,
-                    summary,
-                    output,
-                    links,
-                    command,
-                    exit_code: out.status,
-                    duration_ms: now_ms().saturating_sub(started),
-                    destination,
-                    refspec: Some(spec),
-                    committed: new_id_hash.is_some(),
-                    commit_hash: new_id_hash.clone(),
-                    amended: new_id_hash.is_some(),
-                }
-            }
-            Err(e) => {
-                let message = t!("failed_run_git_push", e = e);
-                failed_result(req.id, message, command, destination, Some(spec), started)
-            }
-        }
+        let meta = PushFlowMeta {
+            req_id: req.id,
+            form: form.clone(),
+            repo: repo.clone(),
+            remote: remote.clone(),
+            branch: built.branch.clone(),
+            source,
+            destination: built.destination.clone(),
+            spec,
+            command,
+            started,
+            flow: PushFlowKind::Push { new_id: new_id_hash.is_some(), new_id_hash: new_id_hash.clone() },
+        };
+        self.launch_push(meta, ctx)
     }
 
     fn commit_push_response(&mut self, req: &PushReq, ctx: &Invocation) -> PushResult {
@@ -1426,6 +1659,7 @@ impl GerritPush {
         if !missing.is_empty() {
             return fail(required_gate_message(&missing));
         }
+        Self::borrow_background_budget("Gerrit Push");
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return fail(e),
@@ -1440,6 +1674,12 @@ impl GerritPush {
         }
         if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
             return fail(t!("invalid_remote_name"));
+        }
+        if let Err(message) = self.ensure_git_ready(ctx) {
+            return fail(message);
+        }
+        if let Err(message) = self.ensure_call_budget() {
+            return fail(message);
         }
         let Some(project) = ctx.project() else {
             return fail(t!("no_project_open"));
@@ -1554,84 +1794,26 @@ impl GerritPush {
             Some(units),
             Some(&t!("committed_pushing_gerrit")),
         );
-        let pushed = git::push(&repo, &remote, &spec);
-        task.report(units, Some(units), Some(&t!("done")));
         drop(task);
-        self.save_prefs_from_form(form);
-        self.update_status_item(ctx);
-
-        let short = outcome.short_hash.clone();
-        let mut combined = outcome.output.trim().to_string();
-        if let Some(warning) = outcome.warning.clone() {
-            if !combined.is_empty() {
-                combined.push_str("\n\n");
-            }
-            combined.push_str(&warning);
-        }
-        match pushed {
-            Ok(out) => {
-                let ok = out.status == Some(0);
-                let push_output = compose_output(&out.stdout, &out.stderr);
-                if !push_output.is_empty() {
-                    if !combined.is_empty() {
-                        combined.push_str("\n\n");
-                    }
-                    combined.push_str(&push_output);
-                }
-                let output = clip_output(&combined);
-                let links = extract_links(&output);
-                let error = if ok { None } else { Some(friendly_error(&output)) };
-                if !ok {
-                    maybe_post_closed_change(req.id, &repo, &remote, "HEAD", &output, &built.branch);
-                }
-                let summary = if ok {
-                    if links.is_empty() {
-                        t!("committed_pushed_gerrit", short = short)
-                    } else {
-                        t!("committed_pushed_successfully_created_updated_change_s", short = short, p0 = links.len())
-                    }
-                } else {
-                    t!("committed_but_push_failed", short = short, p0 = error.clone().unwrap_or_default())
-                };
-                PushResult {
-                    op: "push-result",
-                    id: req.id,
-                    ok,
-                    error,
-                    summary,
-                    output,
-                    links,
-                    command,
-                    exit_code: out.status,
-                    duration_ms: now_ms().saturating_sub(started),
-                    destination,
-                    refspec: Some(spec),
-                    committed: true,
-                    commit_hash: Some(outcome.hash),
-                    amended: false,
-                }
-            }
-            Err(e) => {
-                let message = t!("committed_but_running_git_push_failed", short = short, e = e);
-                PushResult {
-                    op: "push-result",
-                    id: req.id,
-                    ok: false,
-                    error: Some(message.clone()),
-                    summary: message,
-                    output: clip_output(&combined),
-                    links: Vec::new(),
-                    command,
-                    exit_code: None,
-                    duration_ms: now_ms().saturating_sub(started),
-                    destination,
-                    refspec: Some(spec),
-                    committed: true,
-                    commit_hash: Some(outcome.hash),
-                    amended: false,
-                }
-            }
-        }
+        let meta = PushFlowMeta {
+            req_id: req.id,
+            form: form.clone(),
+            repo: repo.clone(),
+            remote: remote.clone(),
+            branch: built.branch.clone(),
+            source: "HEAD".into(),
+            destination: built.destination.clone(),
+            spec: spec.clone(),
+            command: command.clone(),
+            started,
+            flow: PushFlowKind::CommitPush {
+                short: outcome.short_hash.clone(),
+                commit_output: outcome.output.clone(),
+                warning: outcome.warning.clone(),
+                hash: outcome.hash.clone(),
+            },
+        };
+        self.launch_push(meta, ctx)
     }
 
     /// One-click amend of HEAD so the installed commit-msg hook adds the
@@ -1640,6 +1822,13 @@ impl GerritPush {
         let fail = |message: String| serde_json::json!({ "op": "amend-result", "id": id, "ok": false, "message": message });
         if repo.is_empty() {
             return fail(t!("select_repository"));
+        }
+        Self::borrow_background_budget("Gerrit Push");
+        if let Err(message) = self.ensure_git_ready(ctx) {
+            return fail(message);
+        }
+        if let Err(message) = self.ensure_call_budget() {
+            return fail(message);
         }
         let Some(project) = ctx.project() else {
             return fail(t!("no_project_open"));
@@ -1706,6 +1895,7 @@ impl GerritPush {
         if !missing.is_empty() {
             return fail(required_gate_message(&missing));
         }
+        Self::borrow_background_budget("Gerrit Push");
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return fail(e),
@@ -1720,6 +1910,12 @@ impl GerritPush {
         }
         if remote.starts_with('-') || remote.chars().any(|c| c.is_whitespace()) {
             return fail(t!("invalid_remote_name"));
+        }
+        if let Err(message) = self.ensure_git_ready(ctx) {
+            return fail(message);
+        }
+        if let Err(message) = self.ensure_call_budget() {
+            return fail(message);
         }
         let Some(project) = ctx.project() else {
             return fail(t!("no_project_open"));
@@ -1795,13 +1991,26 @@ impl GerritPush {
                     }
                 }
                 Some(cid) => {
-                    let gate_task = host::begin_task(&t!("gerrit_precheck"), true);
-                    let mut gp = |m: &str| {
-                        gate_task.report(0, Some(1), Some(m));
-                        !gate_task.is_cancelled()
+                    let ssh_blocked = self.ssh_blocked_reason(ctx);
+                    if recover == "restore" {
+                        if let Some(reason) = ssh_blocked {
+                            return gate_fail(reason, None);
+                        }
+                    }
+                    let queried = if let Some(reason) = ssh_blocked {
+                        // The gate degrades silently when ssh is unavailable; an
+                        // explicit restore reports the program-state reason instead.
+                        Err(reason)
+                    } else {
+                        let gate_task = host::begin_task(&t!("gerrit_precheck"), true);
+                        let mut gp = |m: &str| {
+                            gate_task.report(0, Some(1), Some(m));
+                            !gate_task.is_cancelled()
+                        };
+                        let queried = precheck::query_changes(&remote_url, std::slice::from_ref(cid), &mut gp);
+                        drop(gate_task);
+                        queried
                     };
-                    let queried = precheck::query_changes(&remote_url, std::slice::from_ref(cid), &mut gp);
-                    drop(gate_task);
                     match queried {
                         Ok(list) => {
                             if let Some(c) = precheck::find_for_target(&list, cid, &built.branch) {
@@ -1955,77 +2164,395 @@ impl GerritPush {
             };
         }
         task.report(2, Some(4), Some(&t!("amend_done_pushing_gerrit")));
-        let pushed = git::push(&repo, &remote, &spec);
-        task.report(4, Some(4), Some(&t!("done")));
         drop(task);
-        self.save_prefs_from_form(form);
-        self.update_status_item(ctx);
-        match pushed {
-            Ok(out) => {
-                let ok = out.status == Some(0);
-                let push_output = compose_output(&out.stdout, &out.stderr);
-                if !push_output.is_empty() {
-                    if !combined.is_empty() {
-                        combined.push_str("\n\n");
-                    }
-                    combined.push_str(&push_output);
-                }
-                let output = clip_output(&combined);
-                let links = extract_links(&output);
-                let error = if ok { None } else { Some(friendly_error(&output)) };
-                if !ok {
-                    maybe_post_closed_change(req.id, &repo, &remote, "HEAD", &output, &built.branch);
-                }
-                let summary = if ok {
-                    if new_id_flow {
-                        t!("rewrote_change_id_amended_file_s_folded_pushed", short = short, p0 = outcome.file_count)
-                    } else if links.is_empty() {
-                        t!("amended_file_s_folded_pushed_gerrit", short = short, p0 = outcome.file_count)
-                    } else {
-                        t!("amended_file_s_folded_pushed_successfully_updated_change", short = short, p0 = outcome.file_count, p1 = links.len())
-                    }
-                } else {
-                    t!("amended_but_push_failed", short = short, p0 = error.clone().unwrap_or_default())
-                };
-                PushResult {
-                    op: "push-result",
-                    id: req.id,
-                    ok,
-                    error,
-                    summary,
-                    output,
-                    links,
-                    command,
-                    exit_code: out.status,
-                    duration_ms: now_ms().saturating_sub(started),
-                    destination,
-                    refspec: Some(spec),
-                    committed: true,
-                    commit_hash: Some(outcome.hash),
-                    amended: true,
-                }
+        let meta = PushFlowMeta {
+            req_id: req.id,
+            form: form.clone(),
+            repo: repo.clone(),
+            remote: remote.clone(),
+            branch: built.branch.clone(),
+            source: "HEAD".into(),
+            destination: built.destination.clone(),
+            spec: spec.clone(),
+            command: command.clone(),
+            started,
+            flow: PushFlowKind::AmendPush {
+                new_id_flow,
+                short: outcome.short_hash.clone(),
+                amend_output: outcome.output.clone(),
+                warning: outcome.warning.clone(),
+                file_count: outcome.file_count,
+                hash: outcome.hash.clone(),
+            },
+        };
+        self.launch_push(meta, ctx)
+    }
+
+    // ---- detached push jobs (API 1.26 tasks.begin-detached + process.start) ----
+
+    /// Starts a detached push job (or finishes synchronously in tests / when a
+    /// detached task cannot be created). When pending it sets `launch_deferred`
+    /// and returns a placeholder that the caller must not deliver.
+    fn launch_push(&mut self, meta: PushFlowMeta, ctx: &Invocation) -> PushResult {
+        let seq = self.next_job_seq;
+        self.next_job_seq = seq.wrapping_add(1);
+        let job_id = format!("gerrit-push-{seq}");
+        let timer_id = format!("{JOB_TIMER_PREFIX}{seq}");
+        let title = push_job_title(&meta.flow);
+        let task = match host::begin_detached_task(&job_id, title) {
+            Ok(task) => task,
+            Err(e) => {
+                host::log(LogLevel::Warn, &format!("detached push task unavailable ({e}); pushing in this call"));
+                let out = git::push(&meta.repo, &meta.remote, &meta.spec).map_err(|e| e.to_string());
+                return self.finish_push_flow(meta, out, ctx);
+            }
+        };
+        task.report(0, Some(1), Some(&t!("pushing_gerrit")));
+        match start_push_process(&meta) {
+            Ok(jobs::Started::Done(out)) => {
+                task.report(1, Some(1), Some(&t!("push_finished")));
+                drop(task);
+                self.finish_push_flow(meta, out, ctx)
             }
             Err(e) => {
-                let message = t!("amended_but_running_git_push_failed", short = short, e = e);
-                PushResult {
-                    op: "push-result",
-                    id: req.id,
-                    ok: false,
-                    error: Some(message.clone()),
-                    summary: message,
-                    output: clip_output(&combined),
-                    links: Vec::new(),
-                    command,
-                    exit_code: None,
-                    duration_ms: now_ms().saturating_sub(started),
-                    destination,
-                    refspec: Some(spec),
-                    committed: true,
-                    commit_hash: Some(outcome.hash),
-                    amended: true,
+                drop(task);
+                self.finish_push_flow(meta, Err(e), ctx)
+            }
+            Ok(jobs::Started::Running(process)) => {
+                if let Err(e) = host::schedule(&timer_id, jobs::JOB_POLL_MS) {
+                    let mut process = process;
+                    let _ = process.killed_output();
+                    drop(task);
+                    return self.finish_push_flow(meta, Err(format!("cannot schedule push poll timer: {e}")), ctx);
+                }
+                let started = meta.started;
+                let id = meta.req_id;
+                let window_key = invocation_window_key(ctx);
+                self.push_jobs.push(PushJob { job_id, timer_id, task, process, meta, window_key, cancel_requested: false });
+                self.launch_deferred = true;
+                deferred_push_result(id, started)
+            }
+        }
+    }
+
+    /// Builds the final push result once the git push child finished (or failed
+    /// to run), saves prefs and refreshes the status bar.
+    fn finish_push_flow(
+        &mut self,
+        meta: PushFlowMeta,
+        pushed: Result<openidea_plugin::ProcessOutput, String>,
+        ctx: &Invocation,
+    ) -> PushResult {
+        let PushFlowMeta { req_id, form, repo, remote, branch, source, destination, spec, command, started, flow } = meta;
+        self.save_prefs_from_form(&form);
+        self.update_status_item(ctx);
+        let duration_ms = now_ms().saturating_sub(started);
+        let destination = Some(destination);
+        let refspec = Some(spec);
+        match flow {
+            PushFlowKind::Push { new_id, new_id_hash } => match pushed {
+                Ok(out) => {
+                    let ok = out.status == Some(0);
+                    let output = compose_output(&out.stdout, &out.stderr);
+                    let links = extract_links(&output);
+                    let error = if ok { None } else { Some(friendly_error(&output)) };
+                    if !ok {
+                        maybe_post_closed_change(req_id, &repo, &remote, &source, &output, &branch);
+                    }
+                    let summary = if ok {
+                        if new_id {
+                            t!("rewrote_change_id_pushed_new_change")
+                        } else if links.is_empty() {
+                            t!("push_finished")
+                        } else {
+                            t!("pushed_successfully_created_updated_change_s", p0 = links.len())
+                        }
+                    } else {
+                        error.clone().unwrap_or_else(|| t!("push_failed"))
+                    };
+                    PushResult {
+                        op: "push-result",
+                        id: req_id,
+                        ok,
+                        error,
+                        summary,
+                        output,
+                        links,
+                        command,
+                        exit_code: out.status,
+                        duration_ms,
+                        destination,
+                        refspec,
+                        committed: new_id,
+                        commit_hash: new_id_hash,
+                        amended: new_id,
+                    }
+                }
+                Err(e) => failed_result(req_id, t!("failed_run_git_push", e = e), command, destination, refspec, started),
+            },
+            PushFlowKind::CommitPush { short, commit_output, warning, hash } => {
+                let combined = join_output_warning(&commit_output, &warning);
+                match pushed {
+                    Ok(out) => {
+                        let ok = out.status == Some(0);
+                        let push_output = compose_output(&out.stdout, &out.stderr);
+                        let mut combined_all = combined;
+                        if !push_output.is_empty() {
+                            if !combined_all.is_empty() {
+                                combined_all.push_str("\n\n");
+                            }
+                            combined_all.push_str(&push_output);
+                        }
+                        let output = clip_output(&combined_all);
+                        let links = extract_links(&output);
+                        let error = if ok { None } else { Some(friendly_error(&output)) };
+                        if !ok {
+                            maybe_post_closed_change(req_id, &repo, &remote, "HEAD", &output, &branch);
+                        }
+                        let summary = if ok {
+                            if links.is_empty() {
+                                t!("committed_pushed_gerrit", short = short)
+                            } else {
+                                t!("committed_pushed_successfully_created_updated_change_s", short = short, p0 = links.len())
+                            }
+                        } else {
+                            t!("committed_but_push_failed", short = short, p0 = error.clone().unwrap_or_default())
+                        };
+                        PushResult {
+                            op: "push-result",
+                            id: req_id,
+                            ok,
+                            error,
+                            summary,
+                            output,
+                            links,
+                            command,
+                            exit_code: out.status,
+                            duration_ms,
+                            destination,
+                            refspec,
+                            committed: true,
+                            commit_hash: Some(hash),
+                            amended: false,
+                        }
+                    }
+                    Err(e) => {
+                        let message = t!("committed_but_running_git_push_failed", short = short, e = e);
+                        PushResult {
+                            op: "push-result",
+                            id: req_id,
+                            ok: false,
+                            error: Some(message.clone()),
+                            summary: message,
+                            output: clip_output(&combined),
+                            links: Vec::new(),
+                            command,
+                            exit_code: None,
+                            duration_ms,
+                            destination,
+                            refspec,
+                            committed: true,
+                            commit_hash: Some(hash),
+                            amended: false,
+                        }
+                    }
+                }
+            }
+            PushFlowKind::AmendPush { new_id_flow, short, amend_output, warning, file_count, hash } => {
+                let combined = join_output_warning(&amend_output, &warning);
+                match pushed {
+                    Ok(out) => {
+                        let ok = out.status == Some(0);
+                        let push_output = compose_output(&out.stdout, &out.stderr);
+                        let mut combined_all = combined;
+                        if !push_output.is_empty() {
+                            if !combined_all.is_empty() {
+                                combined_all.push_str("\n\n");
+                            }
+                            combined_all.push_str(&push_output);
+                        }
+                        let output = clip_output(&combined_all);
+                        let links = extract_links(&output);
+                        let error = if ok { None } else { Some(friendly_error(&output)) };
+                        if !ok {
+                            maybe_post_closed_change(req_id, &repo, &remote, "HEAD", &output, &branch);
+                        }
+                        let summary = if ok {
+                            if new_id_flow {
+                                t!("rewrote_change_id_amended_file_s_folded_pushed", short = short, p0 = file_count)
+                            } else if links.is_empty() {
+                                t!("amended_file_s_folded_pushed_gerrit", short = short, p0 = file_count)
+                            } else {
+                                t!("amended_file_s_folded_pushed_successfully_updated_change", short = short, p0 = file_count, p1 = links.len())
+                            }
+                        } else {
+                            t!("amended_but_push_failed", short = short, p0 = error.clone().unwrap_or_default())
+                        };
+                        PushResult {
+                            op: "push-result",
+                            id: req_id,
+                            ok,
+                            error,
+                            summary,
+                            output,
+                            links,
+                            command,
+                            exit_code: out.status,
+                            duration_ms,
+                            destination,
+                            refspec,
+                            committed: true,
+                            commit_hash: Some(hash),
+                            amended: true,
+                        }
+                    }
+                    Err(e) => {
+                        let message = t!("amended_but_running_git_push_failed", short = short, e = e);
+                        PushResult {
+                            op: "push-result",
+                            id: req_id,
+                            ok: false,
+                            error: Some(message.clone()),
+                            summary: message,
+                            output: clip_output(&combined),
+                            links: Vec::new(),
+                            command,
+                            exit_code: None,
+                            duration_ms,
+                            destination,
+                            refspec,
+                            committed: true,
+                            commit_hash: Some(hash),
+                            amended: true,
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// Cancels a detached push: kills its child and reports the cancel result.
+    fn finish_cancelled_push(&mut self, meta: &PushFlowMeta, partial: openidea_plugin::ProcessOutput, ctx: &Invocation) -> PushResult {
+        self.save_prefs_from_form(&meta.form);
+        self.update_status_item(ctx);
+        let partial_output = compose_output(&partial.stdout, &partial.stderr);
+        let (message, committed, amended, commit_hash, base) = match &meta.flow {
+            PushFlowKind::Push { new_id, new_id_hash } => (
+                t!("push_cancelled"),
+                *new_id,
+                *new_id,
+                new_id_hash.clone(),
+                String::new(),
+            ),
+            PushFlowKind::CommitPush { short, commit_output, warning, hash } => (
+                t!("committed_but_push_cancelled", short = short),
+                true,
+                false,
+                Some(hash.clone()),
+                join_output_warning(commit_output, warning),
+            ),
+            PushFlowKind::AmendPush { short, amend_output, warning, hash, .. } => (
+                t!("amended_but_push_cancelled", short = short),
+                true,
+                true,
+                Some(hash.clone()),
+                join_output_warning(amend_output, warning),
+            ),
+        };
+        let mut output = base;
+        if !partial_output.is_empty() {
+            if !output.is_empty() {
+                output.push_str("\n\n");
+            }
+            output.push_str(&partial_output);
+        }
+        PushResult {
+            op: "push-result",
+            id: meta.req_id,
+            ok: false,
+            error: Some(message.clone()),
+            summary: message,
+            output: clip_output(&output),
+            links: Vec::new(),
+            command: meta.command.clone(),
+            exit_code: None,
+            duration_ms: now_ms().saturating_sub(meta.started),
+            destination: Some(meta.destination.clone()),
+            refspec: Some(meta.spec.clone()),
+            committed,
+            commit_hash,
+            amended,
+        }
+    }
+
+    /// Polls one detached push job from its timer event; reschedules while the
+    /// child still runs, finishes (or cancels) when it ends.
+    fn poll_push_job(&mut self, timer_id: &str, ctx: &Invocation) {
+        let Some(pos) = self.push_jobs.iter().position(|job| job.timer_id == timer_id) else { return; };
+        // Do not poll when the call is nearly over: return and retry on a later
+        // timer event instead of letting the host interrupt the plugin.
+        if jobs::call_budget_ms() < jobs::POLL_SLICE_MS + 120 {
+            let _ = host::schedule(timer_id, jobs::JOB_POLL_MS);
+            return;
+        }
+        if self.push_jobs[pos].cancel_requested || self.push_jobs[pos].task.is_cancelled() {
+            let PushJob { timer_id, task, mut process, meta, .. } = self.push_jobs.remove(pos);
+            let _ = host::cancel_schedule(&timer_id);
+            let partial = process.killed_output();
+            let result = self.finish_cancelled_push(&meta, partial, ctx);
+            drop(task);
+            drop(process);
+            deliver_push_result(&result);
+            return;
+        }
+        let polled = self.push_jobs[pos].process.poll();
+        match polled {
+            Ok(jobs::Poll::Running) => {
+                let _ = host::schedule(timer_id, jobs::JOB_POLL_MS);
+            }
+            Ok(jobs::Poll::Done(out)) => {
+                let PushJob { timer_id, task, meta, .. } = self.push_jobs.remove(pos);
+                let _ = host::cancel_schedule(&timer_id);
+                let result = self.finish_push_flow(meta, Ok(out), ctx);
+                drop(task);
+                deliver_push_result(&result);
+            }
+            Err(e) => {
+                let PushJob { timer_id, task, meta, .. } = self.push_jobs.remove(pos);
+                let _ = host::cancel_schedule(&timer_id);
+                let result = self.finish_push_flow(meta, Err(e), ctx);
+                drop(task);
+                deliver_push_result(&result);
+            }
+        }
+    }
+
+    /// Handles the host's `task-cancelled` event for a detached push task.
+    fn cancel_push_job(&mut self, job_id: &str, ctx: &Invocation) {
+        let Some(pos) = self.push_jobs.iter().position(|job| job.job_id == job_id) else { return; };
+        let PushJob { timer_id, task, mut process, meta, .. } = self.push_jobs.remove(pos);
+        let _ = host::cancel_schedule(&timer_id);
+        let partial = process.killed_output();
+        let result = self.finish_cancelled_push(&meta, partial, ctx);
+        drop(task);
+        drop(process);
+        deliver_push_result(&result);
+    }
+
+    /// Drops every job whose window/project closed (the host ends its child and
+    /// task too; this just keeps the job registry in sync).
+    fn drop_jobs_for_root(&mut self, root: &str) {
+        let key = root_key(root);
+        let mut kept = Vec::new();
+        for job in self.push_jobs.drain(..) {
+            if job.window_key.as_deref() == Some(key.as_str()) {
+                let _ = host::cancel_schedule(&job.timer_id);
+                drop(job);
+            } else {
+                kept.push(job);
+            }
+        }
+        self.push_jobs = kept;
     }
 
     /// Dry-run precheck: local commit facts plus the server state of every
@@ -2045,6 +2572,12 @@ impl GerritPush {
         // The git reads below spawn children before the SSH query; give the whole
         // call the background budget so a slow host spawn cannot trap at 5 s.
         let task = host::begin_task(&t!("gerrit_precheck"), true);
+        if let Err(message) = self.ensure_git_ready(ctx) {
+            return fail(message);
+        }
+        if let Err(message) = self.ensure_call_budget() {
+            return fail(message);
+        }
         let built = match gerrit::build_ref(form) {
             Ok(b) => b,
             Err(e) => return fail(e),
@@ -2085,6 +2618,7 @@ impl GerritPush {
         // is read; a fetch that moves <remote>/<target> is reported as
         // baseChanged so the page reloads the commit list.
         let queryable = ssh_remote && kind == RemoteKind::Gerrit;
+        let ssh_blocked = if queryable { self.ssh_blocked_reason(ctx) } else { None };
         let base_before = git::base_commit(&repo, &remote, &built.branch);
         let fetch_note = if queryable { self.auto_fetch(&repo, &remote, &built.branch) } else { None };
         let base = match &fetch_note {
@@ -2108,6 +2642,8 @@ impl GerritPush {
             (None, Some(t!("remote_not_ssh_address_gerrit_server_status_cannot")))
         } else if !queryable {
             (None, Some(t!("remote_unconfirmed_skip_gerrit_query")))
+        } else if let Some(reason) = ssh_blocked {
+            (None, Some(reason))
         } else if ids.is_empty() {
             (Some(Vec::new()), None)
         } else {
@@ -2221,6 +2757,29 @@ fn failed_result(
         duration_ms: now_ms().saturating_sub(started),
         destination,
         refspec,
+        committed: false,
+        commit_hash: None,
+        amended: false,
+    }
+}
+
+/// Placeholder returned by a push handler whose git push now runs as a
+/// detached job: the caller must not post or notify it; the poll timer posts
+/// the real result later.
+fn deferred_push_result(id: u64, started: u64) -> PushResult {
+    PushResult {
+        op: "push-result",
+        id,
+        ok: false,
+        error: None,
+        summary: String::new(),
+        output: String::new(),
+        links: Vec::new(),
+        command: String::new(),
+        exit_code: None,
+        duration_ms: now_ms().saturating_sub(started),
+        destination: None,
+        refspec: None,
         committed: false,
         commit_hash: None,
         amended: false,
@@ -2651,9 +3210,17 @@ impl Plugin for GerritPush {
                 // initializes it again on the first focus/caret signal.
                 Event::ProjectClosed(root) => {
                     self.initialized_roots.remove(&root_key(root));
+                    self.drop_jobs_for_root(root);
                 }
                 Event::Timer(id) if id == STATUS_TIMER => self.update_status_item(ctx),
                 Event::Timer(id) if id == STATUS_POLL_TIMER => self.update_status_item(ctx),
+                Event::Timer(id) if id.starts_with(JOB_TIMER_PREFIX) => self.poll_push_job(id, ctx),
+                // A detached task's status-bar Cancel: kill the child and report.
+                Event::Other { kind, data } if kind.as_str() == "task-cancelled" => {
+                    let id = serde_json::from_str::<String>(data)
+                        .unwrap_or_else(|_| data.trim().trim_matches('"').to_string());
+                    self.cancel_push_job(&id, ctx);
+                }
                 _ => {}
             }
         }
@@ -5536,5 +6103,230 @@ mod tests {
         let json = serde_json::to_string(&state).expect("state json");
         assert!(!json.contains(&secret), "{json}");
         assert!(json.contains("https://alice@git.example.com/u/proj.git"), "{json}");
+    }
+
+    #[test]
+    fn program_states_reach_the_dialog_state() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 0, "");
+        host.set_program_state("git", ProgramState::Changed);
+        host.set_program_state("ssh", ProgramState::NotApproved);
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        let json = serde_json::to_string(&state).expect("state json");
+        assert!(json.contains("\"programs\":{\"git\":\"changed\",\"ssh\":\"not-approved\"}"), "{json}");
+    }
+
+    #[test]
+    fn approve_program_message_asks_the_host_and_reports_the_new_state() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(Some("/work/proj"));
+        host.set_program_state("git", ProgramState::NotApproved);
+        host.on_process("git", |_args, _stdin| {
+            Ok(ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        host.answer_next_prompt(Some(&["allow"]));
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(r#"{"op":"approve-program","program":"git"}"#, &host.invocation());
+        let texts = view_texts(&host);
+        let msg = texts.iter().find(|m| m.contains("\"op\":\"program-result\"")).expect("program-result posted");
+        assert!(msg.contains("\"ok\":true"), "{msg}");
+        assert!(msg.contains("\"git\":\"ready\""), "{msg}");
+    }
+
+    #[test]
+    fn unapproved_git_blocks_pushes_before_running_git() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(Some("/work/proj"));
+        host.set_program_state("git", ProgramState::NotApproved);
+        host.on_process("git", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        let mut plugin = GerritPush::default();
+        let form = PushForm {
+            repo: "/work/proj".into(),
+            remote: "origin".into(),
+            target: "master".into(),
+            ..Default::default()
+        };
+        let result = plugin.push_response(&PushReq { id: 71, form }, &host.invocation());
+        assert!(!result.ok);
+        let err = result.error.unwrap_or_default();
+        assert!(err.contains("Git 授权尚未确认"), "{err}");
+        assert!(host.process_runs().is_empty(), "no git may run: {:?}", host.process_runs());
+    }
+
+    #[test]
+    fn ssh_program_state_has_a_specific_reason() {
+        let host = probe_host(&[]);
+        let plugin = GerritPush::default();
+        let reason = plugin.ssh_blocked_reason(&host.invocation()).expect("ssh is not granted");
+        assert!(reason.contains("process:ssh"), "{reason}");
+        assert!(git_blocked_message(ProgramState::Changed).contains("Git"));
+        assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
+    fn low_call_budget_skips_status_and_dialog_git_work() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:git", "process:ssh", "storage", "vcs.read", "events"]);
+        host.set_project_root(Some("/work/proj"));
+        host.on_process("git", |_args, _stdin| {
+            Err(openidea_plugin::Error::Failed("no git process expected under a tiny call budget".into()))
+        });
+        host.on_process("ssh", |_args, _stdin| {
+            Err(openidea_plugin::Error::Failed("no ssh process expected under a tiny call budget".into()))
+        });
+        host.set_call_budget(Some(80), 100);
+        let mut plugin = GerritPush::default();
+        plugin.update_status_item(&host.invocation());
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        let fatal = state.fatal.unwrap_or_default();
+        assert!(fatal.contains("预算"), "{fatal}");
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn low_call_budget_refuses_a_push_before_running_git() {
+        let host = install_push_mock(0, "remote: SUCCESS\n");
+        host.set_call_budget(Some(80), 100);
+        let mut plugin = GerritPush::default();
+        plugin.handle_message(PUSH_MSG, &host.invocation());
+        let messages = view_texts(&host);
+        let result = messages.iter().find(|m| m.contains("\"op\":\"push-result\"")).expect("push-result sent");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(result.contains("预算"), "{result}");
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn low_call_budget_skips_auto_fetch() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 0, "");
+        host.set_call_budget(Some(80), 100);
+        let mut plugin = GerritPush::default();
+        assert!(plugin.auto_fetch("/work/proj", "origin", "feature-6.7").is_none());
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
+    }
+
+    fn push_job_for_test(host: &openidea_plugin::mock::MockHost, id: u64) -> PushJob {
+        let task = host::begin_detached_task("gerrit-push-test", "Gerrit Push").expect("detached task");
+        let cmd = git::push_command("/work/proj", "origin", "HEAD:refs/for/master");
+        let process = jobs::ChildProc::spawn(&cmd, None).expect("mock child");
+        let meta = PushFlowMeta {
+            req_id: id,
+            form: PushForm {
+                repo: "/work/proj".into(),
+                remote: "origin".into(),
+                target: "master".into(),
+                ..Default::default()
+            },
+            repo: "/work/proj".into(),
+            remote: "origin".into(),
+            branch: "master".into(),
+            source: "HEAD".into(),
+            destination: "refs/for/master".into(),
+            spec: "HEAD:refs/for/master".into(),
+            command: "git -C /work/proj push origin HEAD:refs/for/master".into(),
+            started: now_ms(),
+            flow: PushFlowKind::Push { new_id: false, new_id_hash: None },
+        };
+        let _ = host;
+        PushJob {
+            job_id: "gerrit-push-test".into(),
+            timer_id: "gerrit-job-test".into(),
+            task,
+            process,
+            meta,
+            window_key: None,
+            cancel_requested: false,
+        }
+    }
+
+    #[test]
+    fn detached_push_job_polls_to_completion_and_posts_the_result() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(None);
+        let mut plugin = GerritPush::default();
+        plugin.push_jobs.push(push_job_for_test(&host, 88));
+        host::schedule("gerrit-job-test", jobs::JOB_POLL_MS).expect("timer scheduled");
+        let event = host.fire_timer("gerrit-job-test").expect("timer fired");
+        plugin.handle_events(&[event], &host.invocation());
+        assert!(plugin.push_jobs.is_empty(), "job finishes and is removed");
+        let texts = view_texts(&host);
+        let result = texts
+            .iter()
+            .find(|m| m.contains("\"op\":\"push-result\""))
+            .expect("push-result posted");
+        assert!(result.contains("\"id\":88"), "{result}");
+        assert!(result.contains("\"ok\":true"), "{result}");
+        assert!(
+            host.tasks()
+                .iter()
+                .any(|t| t.detached_id.as_deref() == Some("gerrit-push-test") && t.ended),
+            "the detached task ends when dropped: {:?}",
+            host.tasks()
+        );
+    }
+
+    #[test]
+    fn detached_push_job_waits_for_call_budget_before_polling() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(None);
+        host.set_call_budget(Some(40), 60);
+        let mut plugin = GerritPush::default();
+        plugin.push_jobs.push(push_job_for_test(&host, 89));
+        plugin.poll_push_job("gerrit-job-test", &host.invocation());
+        assert_eq!(plugin.push_jobs.len(), 1, "job must keep running");
+        assert!(host.timers().contains_key("gerrit-job-test"), "poll rescheduled: {:?}", host.timers());
+        assert!(view_texts(&host).iter().all(|m| !m.contains("push-result")));
+    }
+
+    #[test]
+    fn cancelling_a_detached_push_job_kills_the_child_and_posts_a_cancel_result() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(None);
+        let mut plugin = GerritPush::default();
+        plugin.push_jobs.push(push_job_for_test(&host, 90));
+        plugin.handle_events(
+            &[Event::Other { kind: "task-cancelled".into(), data: "\"gerrit-push-test\"".into() }],
+            &host.invocation(),
+        );
+        assert!(plugin.push_jobs.is_empty(), "cancelled job is removed");
+        let texts = view_texts(&host);
+        let result = texts
+            .iter()
+            .find(|m| m.contains("\"op\":\"push-result\""))
+            .expect("cancel result posted");
+        assert!(result.contains("\"id\":90"), "{result}");
+        assert!(result.contains("\"ok\":false"), "{result}");
+        assert!(result.contains("已取消推送"), "{result}");
+    }
+
+    #[test]
+    fn closing_a_window_drops_its_detached_jobs() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
+        host.set_project_root(None);
+        let mut plugin = GerritPush::default();
+        let mut job = push_job_for_test(&host, 91);
+        job.window_key = Some("/work/proj".into());
+        plugin.push_jobs.push(job);
+        plugin.handle_events(&[Event::ProjectClosed("/work/proj".into())], &host.invocation());
+        assert!(plugin.push_jobs.is_empty(), "closed window's job is dropped");
+        assert!(host.tasks().iter().all(|t| t.ended), "its detached task ends: {:?}", host.tasks());
     }
 }

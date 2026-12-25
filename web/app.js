@@ -69,6 +69,7 @@
     btnCopyOutput: $("btnCopyOutput"),
     toast: $("toast"),
     branchPill: $("branchPill"),
+    programNotice: $("programNotice"),
   };
 
   const s = {
@@ -100,6 +101,7 @@
     lastAmendPaths: null,
     lastPushOp: "push",
     intercept: false,
+    programBusy: false,
   };
 
   let previewTimer = 0;
@@ -884,6 +886,8 @@
     const commitMode = s.mode === "commit";
     const pending = s.sel && s.sel.pending;
     const missingReq = missingRequiredFields();
+    const programs = (s.sel && s.sel.programs) || null;
+    const gitBlocked = !!(programs && programs.git && programs.git !== "ready");
     let disabled = false;
     if (s.pushing || s.amendConfirm) {
       disabled = true;
@@ -892,6 +896,8 @@
     } else if (s.loading) {
       disabled = true;
     } else if (s.sel.pushBlocked) {
+      disabled = true;
+    } else if (gitBlocked) {
       disabled = true;
     } else if (!el.targetInput.value.trim()) {
       disabled = true;
@@ -995,6 +1001,75 @@
     updatePushEnabled();
   }
 
+  const PROGRAM_NOTICE_KEYS = {
+    git: {
+      "not-granted": "program_git_not_granted_ui",
+      "not-approved": "program_git_not_approved_ui",
+      "changed": "program_git_changed_ui",
+    },
+    ssh: {
+      "not-granted": "program_ssh_not_granted_ui",
+      "not-approved": "program_ssh_not_approved_ui",
+      "changed": "program_ssh_changed_ui",
+    },
+  };
+
+  // Executable approval state from process.program-state (API 1.26): show why
+  // git/ssh cannot run and offer the host re-approval prompt for not-approved.
+  function renderProgramNotice() {
+    const box = el.programNotice;
+    if (!box) return;
+    box.innerHTML = "";
+    const programs = s.sel && s.sel.programs;
+    if (!programs || s.fatal || !s.sel) {
+      show(box, false);
+      return;
+    }
+    const rows = [];
+    for (const program of ["git", "ssh"]) {
+      const state = programs[program] || "ready";
+      if (state === "ready") continue;
+      if (program === "ssh" && s.sel.precheckEnabled === false) continue;
+      const key = (PROGRAM_NOTICE_KEYS[program] || {})[state];
+      if (key) rows.push({ program, state, key });
+    }
+    if (!rows.length) {
+      show(box, false);
+      return;
+    }
+    for (const row of rows) {
+      const notice = document.createElement("div");
+      notice.className = "notice " + (row.program === "ssh" && row.state === "not-granted" ? "info" : "warn");
+      const icon = document.createElement("span");
+      icon.className = "notice-icon";
+      icon.textContent = "!";
+      const body = document.createElement("div");
+      body.className = "notice-body";
+      const title = document.createElement("div");
+      title.className = "notice-title";
+      title.textContent = I18N.t(row.key);
+      body.appendChild(title);
+      notice.appendChild(icon);
+      notice.appendChild(body);
+      if (row.state === "not-approved") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn";
+        btn.textContent = I18N.t(row.program === "git" ? "program_reapprove_git" : "program_reapprove_ssh");
+        btn.disabled = !!s.programBusy;
+        btn.addEventListener("click", () => {
+          if (s.programBusy) return;
+          s.programBusy = true;
+          renderProgramNotice();
+          send({ op: "approve-program", program: row.program });
+        });
+        notice.appendChild(btn);
+      }
+      box.appendChild(notice);
+    }
+    show(box, true);
+  }
+
   function requestPreview() {
     if (!s.sel || s.sel.fatal || s.fatal) return;
     clearTimeout(previewTimer);
@@ -1051,6 +1126,7 @@
     show(el.loading, false);
     show(el.main, false);
     show(el.fatal, true);
+    show(el.programNotice, false);
     setText(el.fatalText, message || I18N.t("unknown_error"));
     setText(el.repoPath, projectRoot || "");
     el.repoPath.title = projectRoot || "";
@@ -1085,6 +1161,7 @@
     s.closedChange = null;
     s.intercept = false;
     s.lastAmendPaths = null;
+    s.programBusy = false;
     // Invalidate any refresh still in flight so its state cannot replace init.
     s.activeRefreshId = -1;
     document.body.classList.remove("result-mode");
@@ -1202,6 +1279,8 @@
     show(el.loading, false);
     show(el.fatal, false);
     show(el.main, true);
+    s.programBusy = false;
+    renderProgramNotice();
 
     renderAll();
     requestPreview();
@@ -1248,6 +1327,15 @@
     } else {
       renderCommits();
     }
+  }
+
+  function onProgramResult(msg) {
+    s.programBusy = false;
+    if (s.sel && msg.programs) s.sel.programs = msg.programs;
+    if (msg.message) toast(msg.message);
+    renderProgramNotice();
+    updatePushEnabled();
+    if (msg.ok && msg.program === "ssh" && s.sel && s.sel.precheckEnabled !== false) schedulePrecheck();
   }
 
   // ---------------------------------------------------------------- precheck
@@ -1492,6 +1580,7 @@
       if (s.sel) {
         // A push is in flight: keep it running and only refresh the labels.
         renderCommits();
+        renderProgramNotice();
         updatePushEnabled();
       }
     }
@@ -1509,6 +1598,7 @@
       s.precheckRunning = false;
     }
     renderCommits();
+    renderProgramNotice();
     updatePushEnabled();
     if (s.intercept) refreshIntercept();
   }
@@ -1832,6 +1922,9 @@
         break;
       case "amend-result":
         onAmendResult(msg);
+        break;
+      case "program-result":
+        onProgramResult(msg);
         break;
       case "precheck-result":
         onPrecheck(msg);
