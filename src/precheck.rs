@@ -42,7 +42,14 @@ pub fn parse_ssh_target(url: &str) -> Option<SshTarget> {
         None => (None, authority),
     };
     if let Some(u) = &user {
-        if u.is_empty() || u.starts_with('-') || u.chars().any(|c| c.is_whitespace() || c == '@' || c == '/') {
+        // A colon would make `user:secret@host` an ssh destination whose
+        // password ssh may echo back in its error text; ssh usernames never
+        // carry one.
+        if u.is_empty()
+            || u.starts_with('-')
+            || u.contains(':')
+            || u.chars().any(|c| c.is_control() || c.is_whitespace() || c == '@' || c == '/')
+        {
             return None;
         }
     }
@@ -52,18 +59,37 @@ pub fn parse_ssh_target(url: &str) -> Option<SshTarget> {
         }
         _ => (hostport, None),
     };
-    if host.is_empty() || host.starts_with('-') || host.chars().any(|c| c.is_whitespace() || c == '/' || c == '@') {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '@')
+    {
         return None;
     }
     Some(SshTarget { user, host: host.to_string(), port })
 }
 
-/// The Gerrit project name carried by a remote URL path (`/kaitian/jxc.git`
-/// -> `kaitian/jxc`); `None` when the path is empty.
-pub fn project_of_remote(url: &str) -> Option<String> {
+/// Characters a Gerrit project path (the remote URL path) may contain. The
+/// path ends up inside the remote `gerrit query` command, so anything a shell
+/// or the query parser could read as syntax — whitespace, control characters,
+/// quotes, `;`, `$`, `(`, … — is refused instead of passed on.
+///
+/// The whitelist is deliberately narrow: a project name outside it (Gerrit
+/// itself also allows some punctuation and non-ASCII names) only loses the
+/// server-side precheck, never the push.
+fn safe_project_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        && !path.contains("..")
+        && !path.contains("//")
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+}
+
+/// Project path a remote URL carries, before any validation.
+fn raw_project_path(url: &str) -> Option<String> {
     let url = url.trim();
     let path = if let Some(rest) = url.strip_prefix("ssh://") {
-        rest.split_once('/').map(|(_, p)| format!("/{p}")).unwrap_or_default()
+        rest.split_once('/').map(|(_, p)| p.to_string()).unwrap_or_default()
     } else if !url.contains("://") {
         url.split_once(':').map(|(_, p)| p.to_string()).unwrap_or_default()
     } else {
@@ -72,6 +98,33 @@ pub fn project_of_remote(url: &str) -> Option<String> {
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     if path.is_empty() { None } else { Some(path.to_string()) }
+}
+
+/// The Gerrit project name carried by a remote URL path (`/kaitian/jxc.git`
+/// -> `kaitian/jxc`); `None` when the path is empty or carries characters that
+/// are not safe to put into a remote `gerrit query`.
+pub fn project_of_remote(url: &str) -> Option<String> {
+    let path = raw_project_path(url)?;
+    safe_project_path(&path).then_some(path)
+}
+
+/// True when the remote URL carries a project path that cannot be used in a
+/// `gerrit query` (see [`safe_project_path`]).
+pub fn project_path_invalid(url: &str) -> bool {
+    raw_project_path(url).is_some_and(|p| !safe_project_path(&p))
+}
+
+/// A Gerrit Change-Id: `I` plus 40 hex digits. Anything else would go into the
+/// remote query expression as syntax, so it is refused.
+fn is_change_id(id: &str) -> bool {
+    id.len() == 41 && id.starts_with('I') && id[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// ssh joins its arguments into one remote command string, so a token carrying
+/// a line break or another control character could start a second remote
+/// command. Every argv passed to ssh is checked here first.
+fn ssh_argv_safe(argv: &[String]) -> bool {
+    argv.iter().all(|a| !a.chars().any(|c| c.is_control()))
 }
 
 /// `ssh` arguments for a Gerrit CLI command: batch mode (never prompt), a
@@ -200,6 +253,9 @@ pub fn query_string(project: Option<&str>, ids: &[String]) -> String {
 
 fn ssh_run(target: &SshTarget, gerrit_args: &[String]) -> Result<String, String> {
     let argv = ssh_args(target, gerrit_args);
+    if !ssh_argv_safe(&argv) {
+        return Err(t!("ssh_command_contains_control_characters_refused"));
+    }
     let started = crate::git::process_now_ms();
     let result = host::run_process("ssh", &argv, None);
     let ms = crate::git::process_now_ms().saturating_sub(started);
@@ -211,9 +267,13 @@ fn ssh_run(target: &SshTarget, gerrit_args: &[String]) -> Result<String, String>
     match result {
         Ok(out) if out.status == Some(0) => Ok(out.stdout),
         Ok(out) => {
-            let detail = crate::git::first_line(&out.stderr)
-                .or_else(|| crate::git::first_line(&out.stdout))
-                .unwrap_or_else(|| t!("unknown_reason"));
+            // ssh quotes the destination in its own errors (`user@host: ...`):
+            // mask anything credential-shaped before it reaches the page or a log.
+            let detail = crate::probe::redact_urls(
+                &crate::git::first_line(&out.stderr)
+                    .or_else(|| crate::git::first_line(&out.stdout))
+                    .unwrap_or_else(|| t!("unknown_reason")),
+            );
             Err(t!("gerrit_ssh_command_failed", detail = detail))
         }
         Err(e) => Err(t!("cannot_run_ssh_requires_process_ssh_permission_local", e = e)),
@@ -232,6 +292,12 @@ pub fn query_changes(
     }
     let target = parse_ssh_target(remote_url)
         .ok_or_else(|| t!("remote_not_ssh_address_gerrit_server_status_cannot"))?;
+    if project_path_invalid(remote_url) {
+        return Err(t!("remote_project_path_invalid_gerrit_query_refused"));
+    }
+    if ids.iter().any(|id| !is_change_id(id)) {
+        return Err(t!("invalid_change_id_gerrit_query_refused"));
+    }
     let project = project_of_remote(remote_url);
     let mut out = Vec::new();
     for chunk in ids.chunks(25) {
@@ -282,6 +348,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_path_must_be_safe_for_the_remote_query() {
+        assert_eq!(project_of_remote("ssh://u@h:29418/kaitian/jxc.git").as_deref(), Some("kaitian/jxc"));
+        assert_eq!(project_of_remote("u@h:team/proj").as_deref(), Some("team/proj"));
+        assert_eq!(project_of_remote("ssh://u@h:29418/"), None);
+        // A malicious remote URL must not reach the remote command string.
+        assert_eq!(project_of_remote("ssh://u@h:29418/a b"), None);
+        assert_eq!(project_of_remote("ssh://u@h:29418/a;id"), None);
+        assert_eq!(project_of_remote("ssh://u@h:29418/a$(id)"), None);
+        assert_eq!(project_of_remote("ssh://u@h:29418/a`id`"), None);
+        assert_eq!(project_of_remote("u@h:team/proj\nproject:other"), None);
+        assert!(project_path_invalid("ssh://u@h:29418/a b"));
+        assert!(!project_path_invalid("ssh://u@h:29418/team/proj"));
+        assert!(!project_path_invalid("ssh://u@h:29418/"));
+    }
+
+    #[test]
+    fn query_changes_refuses_unsafe_project_paths_and_change_ids() {
+        // Both checks run before any ssh process is spawned.
+        let err = query_changes("ssh://u@h:29418/a b", &["I0123456789abcdef0123456789abcdef01234567".into()], &mut |_| true)
+            .expect_err("unsafe project path");
+        assert!(err.contains("项目路径"), "{err}");
+        let err = query_changes("ssh://u@h:29418/team/proj", &["Iabc".into()], &mut |_| true)
+            .expect_err("bad change id");
+        assert!(err.contains("Change-Id"), "{err}");
+    }
+
+    #[test]
+    fn ssh_argv_rejects_control_characters() {
+        let ok = ssh_args(&SshTarget { user: None, host: "h".into(), port: None }, &["version".into()]);
+        assert!(ssh_argv_safe(&ok));
+        let bad = ssh_args(
+            &SshTarget { user: None, host: "h".into(), port: None },
+            &["query".into(), "project:a\nproject:b".into()],
+        );
+        assert!(!ssh_argv_safe(&bad));
+    }
+
+    #[test]
     fn parses_ssh_urls_with_user_and_port() {
         let t = parse_ssh_target("ssh://dztyh97@47.109.61.119:29418/kaitian/jxc").unwrap();
         assert_eq!(t.user.as_deref(), Some("dztyh97"));
@@ -308,6 +412,8 @@ mod tests {
         assert!(parse_ssh_target("ssh://").is_none());
         assert!(parse_ssh_target("not a url").is_none());
         assert!(parse_ssh_target("ssh://u ser@host/p").is_none());
+        // A `user:pw@host` destination would put the password in ssh's error text.
+        assert!(parse_ssh_target("ssh://user:pw@host/team/proj").is_none());
     }
 
     #[test]

@@ -25,10 +25,21 @@ const VIEW: &str = "push";
 const PREFS_KEY: &str = "prefs";
 /// Cached remote probe results, keyed by remote push URL.
 const REMOTE_KINDS_KEY: &str = "remoteKinds";
+/// Version of the persisted probe cache. Entries written by an older build may
+/// hold a `NotGerrit` decided from plain `ls-remote` refs, which the current
+/// rules no longer accept, so a cache with another version is dropped and the
+/// next refresh probes again.
+const REMOTE_KINDS_VERSION: u32 = 2;
 /// How long a decisive probe answer (Gerrit / NotGerrit) is trusted.
 const REMOTE_KIND_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long an inconclusive probe (Unknown) suppresses re-probing.
 const REMOTE_UNKNOWN_TTL_MS: u64 = 5 * 60 * 1000;
+/// Upper bound for the inconclusive-probe backoff (`unknown_ttl_ms`).
+const REMOTE_UNKNOWN_MAX_TTL_MS: u64 = 2 * 60 * 60 * 1000;
+/// At most this many remotes are probed when picking a pushable default:
+/// probing is a network call, so a repository with many remotes must not
+/// chain them one after another.
+const MAX_CANDIDATE_REMOTES: usize = 4;
 /// Cap on remembered remote probe entries.
 const REMOTE_KINDS_LIMIT: usize = 32;
 const STATUS_ITEM: &str = "gerrit-push";
@@ -125,6 +136,20 @@ struct RemoteKindEntry {
     url: String,
     kind: RemoteKind,
     at: u64,
+    /// Consecutive inconclusive (`Unknown`) probes of this URL, driving the
+    /// retry backoff.
+    #[serde(default)]
+    misses: u32,
+}
+
+/// Persisted shape of the probe cache (versioned so a rule change can drop
+/// answers that were decided under the old rules).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RemoteKindCache {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<RemoteKindEntry>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -382,8 +407,17 @@ impl GerritPush {
     /// Freshness of one cached probe result: a definitive answer is kept for a
     /// day, an inconclusive one only briefly so a network blip is retried soon.
     fn remote_kind_fresh(entry: &RemoteKindEntry, now: u64) -> bool {
-        let ttl = if entry.kind == RemoteKind::Unknown { REMOTE_UNKNOWN_TTL_MS } else { REMOTE_KIND_TTL_MS };
+        let ttl = if entry.kind == RemoteKind::Unknown { Self::unknown_ttl_ms(entry.misses) } else { REMOTE_KIND_TTL_MS };
         now.saturating_sub(entry.at) < ttl
+    }
+
+    /// Backoff for inconclusive probes: the first retry waits
+    /// `REMOTE_UNKNOWN_TTL_MS`, every further failure doubles it up to
+    /// `REMOTE_UNKNOWN_MAX_TTL_MS`, so a remote that keeps failing is not
+    /// probed again on every status refresh.
+    fn unknown_ttl_ms(misses: u32) -> u64 {
+        let steps = misses.saturating_sub(1).min(8);
+        (REMOTE_UNKNOWN_TTL_MS << steps).min(REMOTE_UNKNOWN_MAX_TTL_MS)
     }
 
     fn remote_kind_cache(&mut self) -> Vec<RemoteKindEntry> {
@@ -391,8 +425,15 @@ impl GerritPush {
             let loaded = host::storage::get(REMOTE_KINDS_KEY)
                 .ok()
                 .flatten()
-                .and_then(|s| serde_json::from_str::<Vec<RemoteKindEntry>>(&s).ok())
-                .unwrap_or_default();
+                .and_then(|s| serde_json::from_str::<RemoteKindCache>(&s).ok())
+                .filter(|cache| cache.version == REMOTE_KINDS_VERSION)
+                .map(|cache| cache.entries)
+                .unwrap_or_default()
+                // The cache is keyed by the redacted URL: an entry that still
+                // carries credentials is never reused.
+                .into_iter()
+                .filter(|e| probe::redact_url(&e.url) == e.url)
+                .collect();
             self.remote_kinds = Some(loaded);
         }
         self.remote_kinds.clone().unwrap_or_default()
@@ -400,7 +441,7 @@ impl GerritPush {
 
     /// Cached probe result for a remote URL, when still fresh.
     fn cached_remote_kind(&mut self, url: &str) -> Option<RemoteKind> {
-        let url = url.trim();
+        let url = probe::redact_url(url.trim());
         if url.is_empty() {
             return None;
         }
@@ -412,18 +453,26 @@ impl GerritPush {
     }
 
     fn remember_remote_kind(&mut self, url: &str, kind: RemoteKind) {
-        let url = url.trim();
+        // Keyed by the redacted URL: credentials never reach plugin storage.
+        let url = probe::redact_url(url.trim());
         if url.is_empty() {
             return;
         }
         let mut entries = self.remote_kind_cache();
+        let previous = entries.iter().find(|e| e.url == url).cloned();
+        let misses = match (&previous, kind) {
+            (Some(p), RemoteKind::Unknown) if p.kind == RemoteKind::Unknown => p.misses.saturating_add(1),
+            (_, RemoteKind::Unknown) => 1,
+            _ => 0,
+        };
         entries.retain(|e| e.url != url);
-        entries.push(RemoteKindEntry { url: url.to_string(), kind, at: now_ms() });
+        entries.push(RemoteKindEntry { url: url.to_string(), kind, at: now_ms(), misses });
         if entries.len() > REMOTE_KINDS_LIMIT {
             let drop_count = entries.len() - REMOTE_KINDS_LIMIT;
             entries.drain(0..drop_count);
         }
-        if let Ok(json) = serde_json::to_string(&entries) {
+        let cache = RemoteKindCache { version: REMOTE_KINDS_VERSION, entries: entries.clone() };
+        if let Ok(json) = serde_json::to_string(&cache) {
             let _ = host::storage::set(REMOTE_KINDS_KEY, &json);
         }
         self.remote_kinds = Some(entries);
@@ -431,8 +480,16 @@ impl GerritPush {
 
     /// What the remote at `url` is: a fresh cached probe answer, otherwise a
     /// live probe when `allow_probe`, otherwise `Unknown`. A failed or
-    /// inconclusive probe is cached as `Unknown` briefly and never blocks.
+    /// inconclusive probe is cached as `Unknown` with exponential backoff and
+    /// never blocks.
     fn remote_kind(&mut self, repo: &str, url: &str, allow_probe: bool) -> RemoteKind {
+        self.remote_kind_with_budget(repo, url, allow_probe, probe::PROBE_BUDGET_MS)
+    }
+
+    /// [`Self::remote_kind`] under an explicit probe budget in milliseconds.
+    /// A budget too small for any probe process answers `Unknown` without
+    /// caching it, so the next refresh can probe properly.
+    fn remote_kind_with_budget(&mut self, repo: &str, url: &str, allow_probe: bool, budget_ms: u32) -> RemoteKind {
         let url = url.trim();
         if url.is_empty() {
             return RemoteKind::Unknown;
@@ -443,17 +500,43 @@ impl GerritPush {
         if !allow_probe {
             return RemoteKind::Unknown;
         }
+        if budget_ms < probe::MIN_PROBE_STEP_MS {
+            host::log(
+                LogLevel::Info,
+                &format!("remote kind url={}: probe skipped (budget exhausted)", probe::redact_url(url)),
+            );
+            return RemoteKind::Unknown;
+        }
         let started = now_ms();
-        let detection = probe::detect(repo, url);
+        let detection = probe::detect_with_budget(repo, url, budget_ms);
         host::log(
             LogLevel::Info,
             &format!(
-                "remote kind url={url} kind={:?} evidence={} ms={}",
+                "remote kind url={} kind={:?} evidence={} ms={}",
+                probe::redact_url(url),
                 detection.kind,
                 detection.evidence,
                 now_ms().saturating_sub(started)
             ),
         );
+        self.record_detection(url, &detection)
+    }
+
+    /// Stores a probe answer unless the probe was cut short by the budget: an
+    /// unanswered probe is neither cached nor counted as a miss, so a later
+    /// refresh or the dialog probes again instead of inheriting a backoff.
+    fn record_detection(&mut self, url: &str, detection: &probe::Detection) -> RemoteKind {
+        if detection.budget_exhausted {
+            host::log(
+                LogLevel::Info,
+                &format!(
+                    "remote kind url={}: probe cut short by budget ({}); not cached",
+                    probe::redact_url(url),
+                    detection.evidence
+                ),
+            );
+            return RemoteKind::Unknown;
+        }
         self.remember_remote_kind(url, detection.kind);
         detection.kind
     }
@@ -515,7 +598,12 @@ impl GerritPush {
             Err(reason) => (
                 Some(FetchNote {
                     ok: false,
-                    text: t!("auto_fetch_failed_remote_branch", remote = remote, branch = branch, reason = reason),
+                    text: t!(
+                        "auto_fetch_failed_remote_branch",
+                        remote = remote,
+                        branch = branch,
+                        reason = probe::redact_urls(&reason)
+                    ),
                 }),
                 "failed",
             ),
@@ -619,14 +707,21 @@ impl GerritPush {
             return ComputedStatus { item, ahead: None, blocked: false };
         }
         let prefs = self.prefs();
+        // Probing is a network call: this refresh may spend at most
+        // STATUS_PROBE_BUDGET_MS across every remote it looks at, so an
+        // unreachable remote cannot hold the status bar open.
+        let deadline = now_ms() + u64::from(probe::STATUS_PROBE_BUDGET_MS);
+        let left = |deadline: u64| -> u32 {
+            deadline.saturating_sub(now_ms()).min(u64::from(probe::PROBE_BUDGET_MS)) as u32
+        };
         let remote = choose_pushable_remote(&remotes, "", &prefs.last_remote, &mut |url| {
-            self.remote_kind(&repo, url, true)
+            self.remote_kind_with_budget(&repo, url, true, left(deadline))
         });
         let remote_url = remote_url_of(&remotes, &remote);
-        let kind = self.remote_kind(&repo, &remote_url, true);
+        let kind = self.remote_kind_with_budget(&repo, &remote_url, true, left(deadline));
         host::log(
             LogLevel::Info,
-            &format!("refresh repo={repo} remote={remote} url={remote_url} kind={kind:?}"),
+            &format!("refresh repo={repo} remote={remote} url={} kind={kind:?}", probe::redact_url(&remote_url)),
         );
         if kind == RemoteKind::NotGerrit {
             return ComputedStatus {
@@ -781,7 +876,27 @@ impl GerritPush {
         })
     }
 
+    /// The dialog's state for this invocation. Remote URLs embedded in it are
+    /// redacted on every path (including the early fatal returns): the page
+    /// only displays them, while the raw URL stays in this process for probing
+    /// and git.
     fn build_state(
+        &mut self,
+        ctx: &Invocation,
+        prefs: &Prefs,
+        repo_override: &str,
+        remote_override: &str,
+        target_override: &str,
+    ) -> State {
+        let mut state = self.build_state_inner(ctx, prefs, repo_override, remote_override, target_override);
+        for remote in &mut state.remotes {
+            remote.fetch_url = probe::redact_url(&remote.fetch_url);
+            remote.push_url = probe::redact_url(&remote.push_url);
+        }
+        state
+    }
+
+    fn build_state_inner(
         &mut self,
         ctx: &Invocation,
         prefs: &Prefs,
@@ -846,8 +961,14 @@ impl GerritPush {
             state.fatal = Some(t!("repository_has_no_git_remote_configured_so_it"));
             return state;
         }
+        // Opening or refreshing the dialog may probe, but only within a bounded
+        // budget shared by every candidate remote.
+        let deadline = now_ms() + u64::from(probe::DIALOG_PROBE_BUDGET_MS);
+        let left = |deadline: u64| -> u32 {
+            deadline.saturating_sub(now_ms()).min(u64::from(probe::PROBE_BUDGET_MS)) as u32
+        };
         state.remote = choose_pushable_remote(&state.remotes, remote_override, &prefs.last_remote, &mut |url| {
-            self.remote_kind(&repo, url, true)
+            self.remote_kind_with_budget(&repo, url, true, left(deadline))
         });
         state.branch = git::current_branch(&repo).unwrap_or_else(|_| "HEAD".into());
         match git::head_commit(&repo) {
@@ -862,7 +983,7 @@ impl GerritPush {
         state.branches = git::branches(&repo, &state.remote);
         state.target = choose_target(target_override, &state.branch);
         let remote_url = remote_url_of(&state.remotes, &state.remote);
-        let kind = self.remote_kind(&repo, &remote_url, true);
+        let kind = self.remote_kind_with_budget(&repo, &remote_url, true, left(deadline));
         state.push_blocked = if kind == RemoteKind::NotGerrit {
             Some(probe::not_gerrit_reason(&state.remote, &remote_url))
         } else {
@@ -876,7 +997,7 @@ impl GerritPush {
         // a server that just failed the probe would only stall the fetch on
         // the same unreachable connect.
         if state.push_blocked.is_none() {
-            state.hook_hint = hook_hint(&remote_url);
+            state.hook_hint = hook_hint(&probe::redact_url(&remote_url));
             state.fetch_note = if kind == RemoteKind::Gerrit {
                 self.auto_fetch(&repo, &state.remote, &state.target)
             } else {
@@ -2283,6 +2404,7 @@ fn choose_pushable_remote(
     }
     let pushable: Vec<RemoteInfo> = remotes
         .iter()
+        .take(MAX_CANDIDATE_REMOTES)
         .filter(|r| kind_of(&remote_url_of(remotes, &r.name)) != RemoteKind::NotGerrit)
         .cloned()
         .collect();
@@ -2380,6 +2502,9 @@ fn compose_output(stdout: &str, stderr: &str) -> String {
         }
         out.push_str(e);
     }
+    // A remote URL with embedded credentials must not come back through git's
+    // own error text ("unable to access 'https://user:secret@host/…'"): mask it.
+    let out = probe::redact_urls(&out);
     const MAX: usize = 20_000;
     if out.chars().count() > MAX {
         let mut cut: String = out.chars().take(MAX).collect();
@@ -2391,7 +2516,9 @@ fn compose_output(stdout: &str, stderr: &str) -> String {
 
 fn clip_output(text: &str) -> String {
     const MAX: usize = 20_000;
-    let trimmed = text.trim();
+    // Credentials embedded in a remote URL must not reach the page through
+    // any git output path (commit/amend/push), whichever one produced it.
+    let trimmed = probe::redact_urls(text.trim());
     if trimmed.chars().count() > MAX {
         let mut cut: String = trimmed.chars().take(MAX).collect();
         cut.push_str(&t!("output_too_long_truncated"));
@@ -4621,8 +4748,26 @@ mod tests {
         use openidea_plugin::mock::MockHost;
 
         let host = MockHost::install()
-            .with_capabilities(&["project.read", "process:git", "storage", "vcs.read", "events"]);
+            .with_capabilities(&["project.read", "process:git", "process:ssh", "storage", "vcs.read", "events"]);
         host.set_project_root(Some("/work/proj"));
+        // The self-hosted GitLab is only known to be non-Gerrit by what its SSH
+        // server answers; the Gerrit remote answers `gerrit version`.
+        host.on_process("ssh", |args, _stdin| {
+            let joined = args.join(" ");
+            if joined.contains("gitlab.mygjp.com.cn") {
+                Ok(ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "Welcome to GitLab, @git! This server does not provide shell access.\n".into(),
+                })
+            } else {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "gerrit version 3.9.7\n".into(),
+                    stderr: String::new(),
+                })
+            }
+        });
         host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
             root: "/work/proj".into(),
             branch: Some("feature-6.7".into()),
@@ -4997,7 +5142,7 @@ mod tests {
     }
 
     #[test]
-    fn ls_remote_plain_refs_without_gerrit_namespaces_marks_not_gerrit() {
+    fn ls_remote_plain_refs_never_conclude_not_gerrit() {
         use openidea_plugin::ProcessOutput;
 
         let host = probe_host(&["process:git", "storage"]);
@@ -5005,6 +5150,8 @@ mod tests {
             let joined = args.join(" ");
             assert!(joined.contains("ls-remote"), "{joined}");
             // The cheap query sees HEAD but no Gerrit refs; the change-ref query is empty.
+            // A brand-new Gerrit project (or one whose meta refs this user cannot
+            // read) answers exactly like this, so it must not be blocked.
             let stdout = if joined.contains("refs/changes/*") {
                 String::new()
             } else {
@@ -5013,10 +5160,9 @@ mod tests {
             Ok(ProcessOutput { status: Some(0), stdout, stderr: String::new() })
         });
         let mut plugin = GerritPush::default();
-        let reason = plugin
-            .push_blocked_reason("/work/proj", "origin", "https://git.example.com/u/proj.git")
-            .expect("blocked");
-        assert!(reason.contains("git.example.com"), "{reason}");
+        let url = "https://git.example.com/u/proj.git";
+        assert!(plugin.push_blocked_reason("/work/proj", "origin", url).is_none(), "plain refs must not block");
+        assert_eq!(plugin.remote_kind("/work/proj", url, true), RemoteKind::Unknown);
         let runs = host.process_runs();
         assert_eq!(runs.len(), 2, "cheap refs first, change refs second: {runs:?}");
         assert!(!runs[0].args.iter().any(|a| a == "refs/changes/*"), "{runs:?}");
@@ -5194,5 +5340,201 @@ mod tests {
             !host.process_runs().iter().any(|r| r.program == "git" && r.args.iter().any(|a| a == "fetch")),
             "an HTTP remote must not run the implicit precheck fetch"
         );
+    }
+
+    #[test]
+    fn inconclusive_probe_backoff_grows_and_is_capped() {
+        // First retry after the base window, then doubling, capped at the max.
+        assert_eq!(GerritPush::unknown_ttl_ms(1), REMOTE_UNKNOWN_TTL_MS);
+        assert_eq!(GerritPush::unknown_ttl_ms(2), REMOTE_UNKNOWN_TTL_MS * 2);
+        assert_eq!(GerritPush::unknown_ttl_ms(3), REMOTE_UNKNOWN_TTL_MS * 4);
+        assert_eq!(GerritPush::unknown_ttl_ms(100), REMOTE_UNKNOWN_MAX_TTL_MS);
+        assert_eq!(GerritPush::unknown_ttl_ms(0), REMOTE_UNKNOWN_TTL_MS, "a missing count behaves like the first miss");
+    }
+
+    #[test]
+    fn repeated_unknown_probes_record_their_miss_count() {
+        use openidea_plugin::ProcessOutput;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = probe_host(&["process:git", "storage"]);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        host.on_process("git", move |_args, _stdin| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(ProcessOutput { status: Some(128), stdout: String::new(), stderr: "fatal: Authentication failed\n".into() })
+        });
+        let mut plugin = GerritPush::default();
+        let url = "https://git.internal.example.com/team/proj.git";
+        assert_eq!(plugin.remote_kind("/work/proj", url, true), RemoteKind::Unknown);
+        assert_eq!(plugin.remote_kind_cache()[0].misses, 1);
+        // Make the cached answer stale so the next lookup probes again.
+        plugin.remote_kinds.as_mut().expect("cache loaded")[0].at = 0;
+        assert_eq!(plugin.remote_kind("/work/proj", url, true), RemoteKind::Unknown);
+        assert_eq!(plugin.remote_kind_cache()[0].misses, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one failing ls-remote per probe, one probe each time");
+    }
+
+    #[test]
+    fn exhausted_probe_budget_skips_the_probe_and_caches_nothing() {
+        let host = probe_host(&["process:git", "storage"]);
+        let mut plugin = GerritPush::default();
+        let url = "https://git.example.com/u/proj.git";
+        assert_eq!(plugin.remote_kind_with_budget("/work/proj", url, true, 0), RemoteKind::Unknown);
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
+        assert!(plugin.remote_kind_cache().is_empty(), "a skipped probe must not be cached");
+    }
+
+    #[test]
+    fn credentials_in_remote_urls_never_reach_the_page_or_git_output() {
+        // Built at run time so no credential-shaped literal sits in the source.
+        let secret = format!("{}{}", "dummy", "pw");
+        let url = format!("https://alice:{secret}@git.example.com/u/proj.git");
+        let host = install_status_mock_remote(&url, Some("1"), true);
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains(&secret), "{json}");
+        assert!(json.contains("https://alice@git.example.com/u/proj.git"), "{json}");
+        // git's own error text carrying the credentialed URL is masked too.
+        let out = compose_output(
+            "",
+            &format!("fatal: unable to access 'https://alice:{secret}@git.example.com/u/proj.git/': 403"),
+        );
+        assert!(!out.contains(&secret), "{out}");
+        assert!(out.contains("https://alice@git.example.com"), "{out}");
+    }
+
+    #[test]
+    fn a_probe_cut_short_by_budget_is_not_cached() {
+        let host = probe_host(&["process:git", "storage"]);
+        let mut plugin = GerritPush::default();
+        let url = "https://git.example.com/u/p.git";
+        let cut = probe::Detection {
+            kind: RemoteKind::Unknown,
+            evidence: "probe-budget-exhausted",
+            budget_exhausted: true,
+        };
+        assert_eq!(plugin.record_detection(url, &cut), RemoteKind::Unknown);
+        assert!(plugin.remote_kind_cache().is_empty(), "a cut-short probe must not be cached");
+        let answered = probe::Detection { kind: RemoteKind::Unknown, evidence: "ls-remote-failed", budget_exhausted: false };
+        assert_eq!(plugin.record_detection(url, &answered), RemoteKind::Unknown);
+        assert_eq!(plugin.remote_kind_cache().len(), 1, "an answered probe is cached");
+        assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
+    fn a_legacy_probe_cache_is_not_trusted() {
+        use openidea_plugin::ProcessOutput;
+
+        let host = probe_host(&["process:git", "storage"]);
+        // Older builds persisted a bare array in which ls-remote alone could
+        // mark a remote not Gerrit; such an answer must not survive the upgrade.
+        let legacy = format!(
+            "[{{\"url\":\"https://git.example.com/u/p.git\",\"kind\":\"notGerrit\",\"at\":{}}}]",
+            now_ms()
+        );
+        openidea_plugin::host::storage::set(REMOTE_KINDS_KEY, &legacy).expect("seed legacy cache");
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            assert!(joined.contains("ls-remote"), "{joined}");
+            Ok(ProcessOutput { status: Some(0), stdout: "0123456789abcdef0123456789abcdef01234567\tHEAD\n".into(), stderr: String::new() })
+        });
+        let mut plugin = GerritPush::default();
+        let url = "https://git.example.com/u/p.git";
+        assert!(
+            plugin.push_blocked_reason("/work/proj", "origin", url).is_none(),
+            "a legacy notGerrit answer must not block"
+        );
+        assert!(
+            host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "ls-remote")),
+            "the legacy cache must be dropped and re-probed: {:?}",
+            host.process_runs()
+        );
+    }
+
+    #[test]
+    fn a_probe_cache_from_another_schema_version_is_ignored() {
+        let host = probe_host(&["process:git", "storage"]);
+        let old = format!(
+            "{{\"version\":1,\"entries\":[{{\"url\":\"https://git.example.com/u/p.git\",\"kind\":\"notGerrit\",\"at\":{}}}]}}",
+            now_ms()
+        );
+        openidea_plugin::host::storage::set(REMOTE_KINDS_KEY, &old).expect("seed v1 cache");
+        let mut plugin = GerritPush::default();
+        let url = "https://git.example.com/u/p.git";
+        assert_eq!(plugin.remote_kind("/work/proj", url, false), RemoteKind::Unknown, "a cache of another schema version is not trusted");
+        assert!(plugin.remote_kind_cache().is_empty());
+        assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
+    fn probe_cache_never_stores_credentials() {
+        use openidea_plugin::ProcessOutput;
+
+        let secret = format!("{}{}", "dummy", "pw");
+        let host = probe_host(&["process:git", "storage"]);
+        host.on_process("git", |args, _stdin| {
+            let joined = args.join(" ");
+            assert!(joined.contains("ls-remote"), "{joined}");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "0123456789abcdef0123456789abcdef01234567\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let url = format!("https://alice:{secret}@git.example.com/u/p.git");
+        let mut plugin = GerritPush::default();
+        assert_eq!(plugin.remote_kind("/work/proj", &url, true), RemoteKind::Gerrit);
+        let stored = host.storage().get(REMOTE_KINDS_KEY).cloned().unwrap_or_default();
+        assert!(stored.contains("https://alice@git.example.com/u/p.git"), "{stored}");
+        assert!(!stored.contains(&secret), "credentials must never reach storage: {stored}");
+        // The cache is keyed by the redacted URL, so the same remote still hits it.
+        assert_eq!(plugin.remote_kind("/work/proj", &url, true), RemoteKind::Gerrit);
+        assert_eq!(host.process_runs().len(), 1, "{:?}", host.process_runs());
+    }
+
+    #[test]
+    fn credentials_are_redacted_on_early_fatal_returns_too() {
+        use openidea_plugin::ProcessOutput;
+        use openidea_plugin::mock::MockHost;
+
+        let secret = format!("{}{}", "dummy", "pw");
+        let url = format!("https://alice:{secret}@git.example.com/u/proj.git");
+        let mock_url = url.clone();
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage", "vcs.read"]);
+        host.set_project_root(Some("/work/proj"));
+        host.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/work/proj".into(),
+            branch: Some("master".into()),
+            ..Default::default()
+        }]);
+        host.on_process("git", move |args, _stdin| {
+            let joined = args.join(" ");
+            let out = |status: i32, stdout: &str, stderr: &str| {
+                Ok(ProcessOutput { status: Some(status), stdout: stdout.to_string(), stderr: stderr.to_string() })
+            };
+            if joined.contains("rev-parse --show-toplevel") {
+                out(0, "/work/proj\n", "")
+            } else if joined.contains("remote -v") {
+                out(0, &format!("origin\t{mock_url} (fetch)\norigin\t{mock_url} (push)\n"), "")
+            } else if joined.contains("ls-remote") {
+                out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n", "")
+            } else if joined.contains("--abbrev-ref HEAD") {
+                out(0, "master\n", "")
+            } else if joined.contains("for-each-ref") {
+                out(0, "", "")
+            } else if joined.contains("rev-parse --verify HEAD") {
+                out(1, "", "fatal: Needed a single revision\n")
+            } else {
+                out(1, "", "unexpected git call")
+            }
+        });
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
+        assert!(state.fatal.is_some(), "an empty repository is a fatal state: {:?}", state.fatal);
+        let json = serde_json::to_string(&state).expect("state json");
+        assert!(!json.contains(&secret), "{json}");
+        assert!(json.contains("https://alice@git.example.com/u/proj.git"), "{json}");
     }
 }

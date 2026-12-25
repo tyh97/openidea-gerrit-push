@@ -1463,6 +1463,11 @@
     s.lastPushOp = op;
     s.closedChange = null;
     const form = collectForm();
+    // An amend that already rewrote HEAD (a previous committed result) leaves
+    // the dialog's tip pointing at the pre-amend commit: the recovery must
+    // push HEAD, not that stale commit, or it would update the Change with the
+    // old content (or be refused as "only HEAD can be rewritten").
+    if (s.lastResultCommitted) form.tip = null;
     form.recover = mode;
     if (op === "amend-push" && paths) form.amendPaths = paths;
     setStatus(mode === "restore" ? I18N.t("restoring_change_pushing") : I18N.t("assigning_new_change_id_pushing"), "");
@@ -1687,7 +1692,8 @@
       const op = msg.committed ? "push" : s.lastPushOp === "amend-push" ? "amend-push" : "push";
       const paths = op === "amend-push" ? s.lastAmendPaths : null;
       const head = el.resultView.querySelector(".result-head");
-      const headIsTip = !s.sel || !(s.sel.commits || []).length || !s.tip || s.tip === s.sel.commits[0].hash;
+      // After an amend already rewrote HEAD, HEAD is what the recovery pushes.
+      const headIsTip = s.lastResultCommitted || !s.sel || !(s.sel.commits || []).length || !s.tip || s.tip === s.sel.commits[0].hash;
       const panel = recoverPanel(s.closedChange.change, op, paths, headIsTip);
       if (head && head.nextSibling) el.resultView.insertBefore(panel, head.nextSibling);
       else el.resultView.appendChild(panel);

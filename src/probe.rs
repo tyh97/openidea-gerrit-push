@@ -8,11 +8,17 @@
 //!    `git ls-remote` for Gerrit-only ref namespaces (`refs/changes/*`,
 //!    `refs/notes/review`, `refs/meta/*`).
 //!
-//! Only a completed probe may conclude `NotGerrit`: an SSH command that
-//! reached the server and answered something else, or an `ls-remote` that
-//! returned regular refs but no Gerrit-only ref. Every failure (missing
-//! permission, auth, network, empty repository) stays `Unknown`, which never
-//! blocks a push.
+//! Only evidence about the server itself may conclude `NotGerrit`: a built-in
+//! public non-Gerrit host, or an SSH command that reached the server and
+//! answered something else. `git ls-remote` can only prove Gerrit: plain refs
+//! without a Gerrit-only namespace are exactly what a brand-new Gerrit project
+//! (or one whose meta refs this user cannot read) answers, so they stay
+//! `Unknown`. Every failure (missing permission, auth, network, empty
+//! repository) also stays `Unknown`, which never blocks a push.
+//!
+//! Probing is a network call, so every probe runs under a time budget: one
+//! remote is probed within `PROBE_BUDGET_MS` in total, and a status-bar refresh
+//! may only spend `STATUS_PROBE_BUDGET_MS` across all of its probes.
 
 use crate::precheck;
 use openidea_plugin::{LogLevel, host};
@@ -32,17 +38,25 @@ pub enum RemoteKind {
 pub struct Detection {
     pub kind: RemoteKind,
     pub evidence: &'static str,
+    /// True when the probe was cut short by its time budget rather than
+    /// answered: such a result is `Unknown` but must not be cached or counted
+    /// as a failed probe, so a later refresh (or the dialog) probes again.
+    pub budget_exhausted: bool,
 }
 
 impl Detection {
     fn gerrit(evidence: &'static str) -> Self {
-        Detection { kind: RemoteKind::Gerrit, evidence }
+        Detection { kind: RemoteKind::Gerrit, evidence, budget_exhausted: false }
     }
     fn not_gerrit(evidence: &'static str) -> Self {
-        Detection { kind: RemoteKind::NotGerrit, evidence }
+        Detection { kind: RemoteKind::NotGerrit, evidence, budget_exhausted: false }
     }
     fn unknown(evidence: &'static str) -> Self {
-        Detection { kind: RemoteKind::Unknown, evidence }
+        Detection { kind: RemoteKind::Unknown, evidence, budget_exhausted: false }
+    }
+    /// `Unknown` because the budget ran out before the server answered.
+    fn budget_cut(evidence: &'static str) -> Self {
+        Detection { kind: RemoteKind::Unknown, evidence, budget_exhausted: true }
     }
 }
 
@@ -168,8 +182,48 @@ pub fn is_known_non_gerrit_host(url: &str) -> bool {
 /// Reason text shown when the remote was probed as not Gerrit.
 pub fn not_gerrit_reason(name: &str, url: &str) -> String {
     let host = host_of_remote(url);
-    let host = if host.is_empty() { url.trim().to_string() } else { host };
+    let host = if host.is_empty() { redact_url(url.trim()) } else { host };
     t!("remote_known_non_gerrit_service_such_github_gitlab", name = name, host = host)
+}
+
+/// Drops embedded credentials from every `scheme://user:secret@host` in `text`,
+/// keeping the username (`scheme://user@host`). Remote URLs may carry a Gerrit
+/// HTTP password; logging, storing or showing one would leak it, so anything
+/// derived from a remote URL goes through here first.
+pub fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let (before, after) = rest.split_at(idx);
+        out.push_str(before);
+        out.push_str("://");
+        let tail = &after[3..];
+        let end = tail
+            .find(|c: char| {
+                matches!(c, '/' | ' ' | '"' | '\'' | '(' | ')' | '<' | '>' | ',' | ';' | '\n' | '\r' | '\t')
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                let user = userinfo.split(':').next().unwrap_or("");
+                if !user.is_empty() {
+                    out.push_str(user);
+                    out.push('@');
+                }
+                out.push_str(host);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// [`redact_urls`] for a single URL.
+pub fn redact_url(url: &str) -> String {
+    redact_urls(url)
 }
 
 /// SSH probe result for one remote.
@@ -186,20 +240,44 @@ const PROBE_TIMEOUT_MS: u32 = 6_000;
 /// Output kept from one probe process: enough ref lines to classify the remote
 /// without buffering a huge ref advertisement.
 const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
+/// Total budget for probing one remote (the SSH version step plus up to two
+/// `ls-remote` steps). A probe never starts another step once the budget is
+/// spent, so one unreachable remote costs at most this long.
+pub const PROBE_BUDGET_MS: u32 = 6_000;
+/// Budget a status-bar refresh may spend probing, across every remote it
+/// looks at. The status bar stays a cheap local read: a probe that cannot
+/// answer inside this window is reported as `Unknown` (not cached as a
+/// verdict) and retried on a later refresh.
+pub const STATUS_PROBE_BUDGET_MS: u32 = 2_000;
+/// Budget a dialog load (open / refresh, an explicit user action) may spend
+/// probing all of its candidate remotes.
+pub const DIALOG_PROBE_BUDGET_MS: u32 = 8_000;
+/// Smallest remaining budget worth spawning another probe process for.
+pub const MIN_PROBE_STEP_MS: u32 = 300;
+
+/// One probe step hit the hard timeout and its child was killed. Such a step
+/// says nothing about the remote: it is treated like a budget cut (`Unknown`,
+/// not cached, no miss counted) instead of a failed probe.
+fn is_probe_timeout(err: &str) -> bool {
+    // `ls_remote` wraps the runner error (`git ls-remote failed: timed out after …`),
+    // so match anywhere in the message rather than only its start.
+    err.contains("timed out after")
+}
 
 /// Runs one probe command with a hard timeout. Outside tests the host child
 /// handle is used so an unreachable server can be killed once the deadline
 /// passes; the mock host cannot script child output, so tests drive the
 /// blocking process runner instead.
-fn run_probe(cmd: &host::Command) -> Result<openidea_plugin::ProcessOutput, String> {
+fn run_probe(cmd: &host::Command, timeout_ms: u32) -> Result<openidea_plugin::ProcessOutput, String> {
     #[cfg(test)]
     {
+        let _ = timeout_ms;
         host::run_command(cmd, None, None).map_err(|e| format!("spawn failed: {e}"))
     }
     #[cfg(not(test))]
     {
         let child = host::start(cmd, None).map_err(|e| format!("spawn failed: {e}"))?;
-        collect_probe_output(&child, PROBE_TIMEOUT_MS)
+        collect_probe_output(&child, timeout_ms)
     }
 }
 
@@ -236,11 +314,11 @@ fn collect_probe_output(
 /// Runs `gerrit version` over the remote's SSH channel. Gerrit always answers
 /// this command for authenticated users; ssh itself exits 255 on transport or
 /// auth failures, which keeps those apart from a server that did answer.
-fn ssh_version_probe(target: &precheck::SshTarget) -> SshProbe {
+fn ssh_version_probe(target: &precheck::SshTarget, timeout_ms: u32) -> SshProbe {
     let argv = precheck::ssh_args(target, &["version".to_string()]);
     let cmd = host::Command::new("ssh").args(argv);
     let started = crate::git::process_now_ms();
-    let result = run_probe(&cmd);
+    let result = run_probe(&cmd, timeout_ms);
     let ms = crate::git::process_now_ms().saturating_sub(started);
     let out = match result {
         Ok(out) => out,
@@ -249,9 +327,11 @@ fn ssh_version_probe(target: &precheck::SshTarget) -> SshProbe {
     if let Some(version) = parse_gerrit_version(&out.stdout).or_else(|| parse_gerrit_version(&out.stderr)) {
         return SshProbe::Gerrit(version);
     }
-    let detail = crate::git::first_line(&out.stderr)
-        .or_else(|| crate::git::first_line(&out.stdout))
-        .unwrap_or_default();
+    // A wrong host may echo `user:pw@host`; nothing credential-shaped goes
+    // into a log line or an error string.
+    let detail = redact_urls(
+        &crate::git::first_line(&out.stderr).or_else(|| crate::git::first_line(&out.stdout)).unwrap_or_default(),
+    );
     match out.status {
         None | Some(255) => SshProbe::Inconclusive(format!("ssh transport failed: {detail}")),
         Some(code) if !out.stdout.trim().is_empty() || !out.stderr.trim().is_empty() => {
@@ -263,7 +343,7 @@ fn ssh_version_probe(target: &precheck::SshTarget) -> SshProbe {
 
 /// `git ls-remote -- <url> <patterns…>` in the repository. `Ok` carries the
 /// ref lines (possibly empty: no matching refs is a successful answer).
-fn ls_remote(repo: &str, url: &str, patterns: &[&'static str]) -> Result<String, String> {
+fn ls_remote(repo: &str, url: &str, patterns: &[&'static str], timeout_ms: u32) -> Result<String, String> {
     let mut args: Vec<String> = vec![
         "-C".into(),
         repo.into(),
@@ -275,10 +355,10 @@ fn ls_remote(repo: &str, url: &str, patterns: &[&'static str]) -> Result<String,
     let started = crate::git::process_now_ms();
     // A probe must never sit on a credential prompt.
     let cmd = host::Command::new("git").args(args.clone()).env("GIT_TERMINAL_PROMPT", "0");
-    let result = match run_probe(&cmd) {
+    let result = match run_probe(&cmd, timeout_ms) {
         // An inherited GIT_TERMINAL_PROMPT makes the env override fail; run
         // without the override instead of losing the probe.
-        Err(e) if e.contains("GIT_TERMINAL_PROMPT") => run_probe(&host::Command::new("git").args(args)),
+        Err(e) if e.contains("GIT_TERMINAL_PROMPT") => run_probe(&host::Command::new("git").args(args), timeout_ms),
         ok => ok,
     };
     let ms = crate::git::process_now_ms().saturating_sub(started);
@@ -308,65 +388,103 @@ const CHEAP_PATTERNS: &[&'static str] = &[
     "refs/meta/dashboards/*",
 ];
 
-fn ls_remote_probe(repo: &str, url: &str) -> Detection {
-    let first = match ls_remote(repo, url, CHEAP_PATTERNS) {
+fn ls_remote_probe(repo: &str, url: &str, budget_ms: u32) -> Detection {
+    let started = crate::git::process_now_ms();
+    let remaining = || -> u32 {
+        let used = crate::git::process_now_ms().saturating_sub(started).min(u64::from(u32::MAX)) as u32;
+        budget_ms.saturating_sub(used)
+    };
+    let safe_url = redact_url(url);
+    let step = remaining();
+    if step < MIN_PROBE_STEP_MS {
+        return Detection::budget_cut("ls-remote-budget-exhausted");
+    }
+    let first = match ls_remote(repo, url, CHEAP_PATTERNS, step.min(PROBE_TIMEOUT_MS)) {
         Ok(out) => out,
         Err(e) => {
-            host::log(LogLevel::Warn, &format!("remote probe {url}: {e}"));
-            return Detection::unknown("ls-remote-failed");
+            host::log(LogLevel::Warn, &format!("remote probe {safe_url}: {}", redact_urls(&e)));
+            return if is_probe_timeout(&e) {
+                Detection::budget_cut("ls-remote-timeout")
+            } else {
+                Detection::unknown("ls-remote-failed")
+            };
         }
     };
     if has_gerrit_refs(&first) {
         return Detection::gerrit("ls-remote-refs");
     }
-    let changes = match ls_remote(repo, url, &["refs/changes/*"]) {
+    let step = remaining();
+    if step < MIN_PROBE_STEP_MS {
+        return Detection::budget_cut("ls-remote-budget-exhausted");
+    }
+    let changes = match ls_remote(repo, url, &["refs/changes/*"], step.min(PROBE_TIMEOUT_MS)) {
         Ok(out) => out,
         Err(e) => {
-            host::log(LogLevel::Warn, &format!("remote probe {url}: {e}"));
-            return Detection::unknown("ls-remote-changes-failed");
+            host::log(LogLevel::Warn, &format!("remote probe {safe_url}: {}", redact_urls(&e)));
+            return if is_probe_timeout(&e) {
+                Detection::budget_cut("ls-remote-changes-timeout")
+            } else {
+                Detection::unknown("ls-remote-changes-failed")
+            };
         }
     };
     if has_gerrit_refs(&changes) {
         return Detection::gerrit("ls-remote-changes");
     }
     if has_refs(&first) {
-        return Detection::not_gerrit("ls-remote-plain-refs");
+        // Plain refs and no Gerrit-only namespace: a brand-new Gerrit project
+        // (or one whose meta refs are not readable by this user) answers
+        // exactly like this, so this is not evidence of a non-Gerrit server.
+        return Detection::unknown("ls-remote-plain-refs");
     }
     Detection::unknown("ls-remote-empty")
 }
 
-/// Probes one remote URL. Never panics or blocks the caller on a failed probe:
-/// every inconclusive answer is `RemoteKind::Unknown`.
-pub fn detect(repo: &str, url: &str) -> Detection {
+/// Probes one remote URL under an explicit total budget in milliseconds
+/// (`PROBE_BUDGET_MS` for a full probe). Never panics, and never blocks the
+/// caller on a failed probe: every inconclusive answer is `RemoteKind::Unknown`.
+/// A budget below `MIN_PROBE_STEP_MS` skips every probe process and answers
+/// `Unknown`.
+pub fn detect_with_budget(repo: &str, url: &str, budget_ms: u32) -> Detection {
+    let budget_ms = budget_ms.min(PROBE_BUDGET_MS);
     let url = url.trim();
+    let safe_url = redact_url(url);
     if url.is_empty() || is_local_remote(url) {
         return Detection::unknown("local-or-empty-url");
     }
     if is_known_non_gerrit_host(url) {
-        host::log(LogLevel::Info, &format!("remote probe {url}: built-in non-Gerrit host"));
+        host::log(LogLevel::Info, &format!("remote probe {safe_url}: built-in non-Gerrit host"));
         return Detection::not_gerrit("builtin-host");
     }
+    if budget_ms < MIN_PROBE_STEP_MS {
+        return Detection::budget_cut("probe-budget-exhausted");
+    }
+    let started = crate::git::process_now_ms();
     if let Some(target) = precheck::parse_ssh_target(url) {
-        match ssh_version_probe(&target) {
+        match ssh_version_probe(&target, budget_ms.min(PROBE_TIMEOUT_MS)) {
             SshProbe::Gerrit(version) => {
-                host::log(LogLevel::Info, &format!("remote probe {url}: ssh gerrit version {version}"));
+                host::log(LogLevel::Info, &format!("remote probe {safe_url}: ssh gerrit version {version}"));
                 return Detection::gerrit("ssh-version");
             }
             SshProbe::NotGerrit(detail) => {
-                host::log(LogLevel::Info, &format!("remote probe {url}: ssh answered but not Gerrit ({detail})"));
+                host::log(
+                    LogLevel::Info,
+                    &format!("remote probe {safe_url}: ssh answered but not Gerrit ({detail})"),
+                );
                 return Detection::not_gerrit("ssh-command");
             }
             SshProbe::Inconclusive(detail) => {
                 host::log(
                     LogLevel::Info,
-                    &format!("remote probe {url}: ssh inconclusive ({detail}); trying git ls-remote"),
+                    &format!("remote probe {safe_url}: ssh inconclusive ({detail}); trying git ls-remote"),
                 );
             }
         }
     } else if !is_http_remote(url) {
         return Detection::unknown("unsupported-url");
     }
-    ls_remote_probe(repo, url)
+    let used = crate::git::process_now_ms().saturating_sub(started).min(u64::from(u32::MAX)) as u32;
+    ls_remote_probe(repo, url, budget_ms.saturating_sub(used))
 }
 
 #[cfg(test)]
@@ -439,6 +557,50 @@ mod tests {
         let out = collect_probe_output(&child, 1_000).expect("probe output");
         assert_eq!(out.status, Some(0));
         assert!(out.stdout.contains("started: git"), "{}", out.stdout);
+    }
+
+    #[test]
+    fn redacts_embedded_credentials_from_urls_and_messages() {
+        // Built at run time so no credential-shaped literal sits in the source.
+        let secret = format!("{}{}", "dummy", "pw");
+        let url = format!("https://alice:{secret}@gerrit.example.com:8443/team/proj.git");
+        assert_eq!(redact_url(&url), "https://alice@gerrit.example.com:8443/team/proj.git");
+        let url = format!("https://alice:{secret}@gerrit.example.com/p");
+        assert_eq!(redact_url(&url), "https://alice@gerrit.example.com/p");
+        assert_eq!(redact_url("https://host/p"), "https://host/p");
+        assert_eq!(redact_url("ssh://u@host:29418/p"), "ssh://u@host:29418/p");
+        assert_eq!(redact_url("git@github.com:u/p.git"), "git@github.com:u/p.git");
+        let msg = format!("fatal: unable to access 'https://bob:{secret}@git.example.com/u/p.git/': 403");
+        assert_eq!(
+            redact_urls(&msg),
+            "fatal: unable to access 'https://bob@git.example.com/u/p.git/': 403"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_step_is_a_budget_cut_not_a_failed_probe() {
+        assert!(is_probe_timeout("timed out after 6000 ms"));
+        // This is the shape `ls_remote_probe` actually sees once `ls_remote` wraps it.
+        assert!(is_probe_timeout("git ls-remote failed: timed out after 2000 ms"));
+        assert!(!is_probe_timeout("spawn failed: permission denied"));
+        assert!(!is_probe_timeout("git ls-remote exit Some(128): fatal: Authentication failed"));
+        assert!(!is_probe_timeout(""));
+    }
+
+    #[test]
+    fn zero_budget_skips_every_probe_process() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["process:git", "process:ssh"]);
+        let d = detect_with_budget("/work/proj", "https://git.example.com/u/p.git", 0);
+        assert_eq!(d.kind, RemoteKind::Unknown);
+        assert_eq!(d.evidence, "probe-budget-exhausted");
+        assert!(d.budget_exhausted, "a cut-short probe must be flagged so it is not cached");
+        assert!(host.process_runs().is_empty(), "{:?}", host.process_runs());
+        // A built-in host is decided without probing, so no budget applies.
+        let builtin = detect_with_budget("/work/proj", "https://github.com/u/p.git", 0);
+        assert_eq!(builtin.kind, RemoteKind::NotGerrit);
+        assert!(!builtin.budget_exhausted);
     }
 
     #[test]
