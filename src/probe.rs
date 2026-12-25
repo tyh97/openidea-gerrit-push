@@ -187,7 +187,7 @@ pub fn not_gerrit_reason(name: &str, url: &str) -> String {
 }
 
 /// Drops embedded credentials from every `scheme://user:secret@host` in `text`,
-/// keeping the username (`scheme://user@host`). Remote URLs may carry a Gerrit
+/// keeping the SSH username (`ssh://user@host`) while HTTP(S) URLs drop the whole userinfo (a token may sit in the username slot). Remote URLs may carry a Gerrit
 /// HTTP password; logging, storing or showing one would leak it, so anything
 /// derived from a remote URL goes through here first.
 pub fn redact_urls(text: &str) -> String {
@@ -197,6 +197,15 @@ pub fn redact_urls(text: &str) -> String {
         let (before, after) = rest.split_at(idx);
         out.push_str(before);
         out.push_str("://");
+        // The scheme decides whether the username can be kept: HTTP(S) remotes
+        // often carry a token in the username slot (`https://<token>@host`), so
+        // their whole userinfo is dropped; SSH usernames are kept.
+        let scheme_start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let scheme = &before[scheme_start..];
+        let hide_user = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
         let tail = &after[3..];
         let end = tail
             .find(|c: char| {
@@ -207,7 +216,7 @@ pub fn redact_urls(text: &str) -> String {
         match authority.rsplit_once('@') {
             Some((userinfo, host)) => {
                 let user = userinfo.split(':').next().unwrap_or("");
-                if !user.is_empty() {
+                if !hide_user && !user.is_empty() {
                     out.push_str(user);
                     out.push('@');
                 }
@@ -573,16 +582,20 @@ mod tests {
         // Built at run time so no credential-shaped literal sits in the source.
         let secret = format!("{}{}", "dummy", "pw");
         let url = format!("https://alice:{secret}@gerrit.example.com:8443/team/proj.git");
-        assert_eq!(redact_url(&url), "https://alice@gerrit.example.com:8443/team/proj.git");
+        assert_eq!(redact_url(&url), "https://gerrit.example.com:8443/team/proj.git");
         let url = format!("https://alice:{secret}@gerrit.example.com/p");
-        assert_eq!(redact_url(&url), "https://alice@gerrit.example.com/p");
+        assert_eq!(redact_url(&url), "https://gerrit.example.com/p");
+        // A token in the username slot (no colon) must not survive either.
+        let token = format!("{}{}", "ghp_", "dummyToken");
+        let url = format!("https://{token}@gerrit.example.com/p");
+        assert_eq!(redact_url(&url), "https://gerrit.example.com/p");
         assert_eq!(redact_url("https://host/p"), "https://host/p");
         assert_eq!(redact_url("ssh://u@host:29418/p"), "ssh://u@host:29418/p");
         assert_eq!(redact_url("git@github.com:u/p.git"), "git@github.com:u/p.git");
         let msg = format!("fatal: unable to access 'https://bob:{secret}@git.example.com/u/p.git/': 403");
         assert_eq!(
             redact_urls(&msg),
-            "fatal: unable to access 'https://bob@git.example.com/u/p.git/': 403"
+            "fatal: unable to access 'https://git.example.com/u/p.git/': 403"
         );
     }
 

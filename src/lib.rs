@@ -776,7 +776,9 @@ impl GerritPush {
             return None;
         }
         let safe = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control());
-        if !safe(remote) || !safe(branch) {
+        // A typed target that is not a valid branch name (e.g. "a:refs/heads/master")
+        // must never reach `git fetch` as a refspec: skip the fetch instead.
+        if !safe(remote) || !safe(branch) || gerrit::normalize_target(branch).is_err() {
             return None;
         }
         if !jobs::has_budget_for(500) {
@@ -1860,7 +1862,7 @@ impl GerritPush {
             "id": id,
             "ok": result.ok,
             "message": result.message,
-            "output": result.output,
+            "output": clip_output(&result.output),
             "oldHash": result.old_hash,
             "newHash": result.new_hash,
         })
@@ -4270,6 +4272,11 @@ mod tests {
         host.set_project_root(Some("/work/proj"));
         let amended = Rc::new(RefCell::new(false));
         let state = amended.clone();
+        // Hook / git output may echo a credentialed URL: the page must get it redacted.
+        let secret = format!("{}{}", "dummy", "pw");
+        let commit_output = format!(
+            "[master 3333333] feat: test\nfatal: unable to access 'https://alice:{secret}@git.example.com/u/proj.git/': 500\n"
+        );
         host.on_process("git", move |args, _stdin| {
             let joined = args.join(" ");
             let out = |status: i32, stdout: &str, stderr: &str| {
@@ -4280,7 +4287,7 @@ mod tests {
                 out(0, "/work/proj\n", "")
             } else if joined.contains("commit --amend") {
                 *state.borrow_mut() = true;
-                out(0, "[master 3333333] feat: test\n", "")
+                out(0, &commit_output, "")
             } else if joined.contains("rev-parse --verify HEAD") {
                 if done { out(0, "3333333333333333333333333333333333333333\n", "") } else { out(0, "1111111111111111111111111111111111111111\n", "") }
             } else if joined.contains("--abbrev-ref HEAD") {
@@ -4315,6 +4322,9 @@ mod tests {
         plugin.handle_message(r#"{"op":"amend-head","id":41,"repo":"/work/proj"}"#, &host.invocation());
         let messages: Vec<String> = host.view_messages().into_iter().map(|(_, text)| text).collect();
         assert!(messages.iter().any(|m| m.contains("\"op\":\"amend-result\"") && m.contains("\"ok\":true")), "{messages:?}");
+        let amend = messages.iter().find(|m| m.contains("\"op\":\"amend-result\"")).expect("amend-result sent");
+        assert!(!amend.contains(&secret), "{amend}");
+        assert!(amend.contains("https://git.example.com/u/proj.git/"), "{amend}");
         // The plugin moved HEAD itself, so the commit-window guard must follow.
         assert_eq!(plugin.pending_head.as_deref(), Some("3333333333333333333333333333333333333333"));
         // A repository outside the project is refused before any git call.
@@ -5488,6 +5498,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_fetch_skips_refspec_like_target_branch() {
+        let host = install_state_mock(GERRIT_REMOTE_LINES, 0, "");
+        let mut plugin = GerritPush::default();
+        let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "a:refs/heads/master");
+        assert!(state.fetch_note.is_none());
+        assert!(
+            !host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "fetch")),
+            "a refspec-like target must never reach git fetch"
+        );
+    }
+
+    #[test]
     fn precheck_auto_fetches_and_skips_immediate_repeat() {
         let host = install_precheck_mock(true, SSH_ABANDONED);
         let mut plugin = GerritPush::default();
@@ -5962,14 +5984,15 @@ mod tests {
         let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "", "");
         let json = serde_json::to_string(&state).unwrap();
         assert!(!json.contains(&secret), "{json}");
-        assert!(json.contains("https://alice@git.example.com/u/proj.git"), "{json}");
+        assert!(json.contains("https://git.example.com/u/proj.git"), "{json}");
+        assert!(!json.contains("alice@"), "{json}");
         // git's own error text carrying the credentialed URL is masked too.
         let out = compose_output(
             "",
             &format!("fatal: unable to access 'https://alice:{secret}@git.example.com/u/proj.git/': 403"),
         );
         assert!(!out.contains(&secret), "{out}");
-        assert!(out.contains("https://alice@git.example.com"), "{out}");
+        assert!(out.contains("https://git.example.com"), "{out}");
     }
 
     #[test]
@@ -6054,7 +6077,7 @@ mod tests {
         let mut plugin = GerritPush::default();
         assert_eq!(plugin.remote_kind("/work/proj", &url, true), RemoteKind::Gerrit);
         let stored = host.storage().get(REMOTE_KINDS_KEY).cloned().unwrap_or_default();
-        assert!(stored.contains("https://alice@git.example.com/u/p.git"), "{stored}");
+        assert!(stored.contains("https://git.example.com/u/p.git"), "{stored}");
         assert!(!stored.contains(&secret), "credentials must never reach storage: {stored}");
         // The cache is keyed by the redacted URL, so the same remote still hits it.
         assert_eq!(plugin.remote_kind("/work/proj", &url, true), RemoteKind::Gerrit);
@@ -6102,7 +6125,7 @@ mod tests {
         assert!(state.fatal.is_some(), "an empty repository is a fatal state: {:?}", state.fatal);
         let json = serde_json::to_string(&state).expect("state json");
         assert!(!json.contains(&secret), "{json}");
-        assert!(json.contains("https://alice@git.example.com/u/proj.git"), "{json}");
+        assert!(json.contains("https://git.example.com/u/proj.git"), "{json}");
     }
 
     #[test]

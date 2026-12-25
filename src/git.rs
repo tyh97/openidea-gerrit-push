@@ -250,8 +250,27 @@ pub enum FetchOutcome {
 /// A missing remote branch is not a failure: a new branch has nothing to fetch
 /// yet. Any other failure returns the first stderr line as the reason.
 pub fn fetch(repo: &str, remote: &str, branch: &str) -> Result<FetchOutcome, String> {
-    let safe = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control());
-    if !safe(remote) || !safe(branch) {
+    // The branch reaches git as a refspec argument: only a plain branch name is
+    // accepted, so a `src:dst` mapping (which would rewrite a local branch) or a
+    // forced/option-like value never reaches git.
+    let safe_token = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && !s.starts_with('+')
+            && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    let safe_branch = |s: &str| {
+        safe_token(s)
+            && s != "@"
+            && !s.chars().any(|c| matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\'))
+            && !s.contains("..")
+            && !s.contains("//")
+            && !s.contains("@{")
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && !s.ends_with(".lock")
+    };
+    if !safe_token(remote) || !safe_branch(branch) {
         return Err("invalid remote or branch name".into());
     }
     // A network fetch can hang on an unreachable host: bound it by a hard
@@ -1108,6 +1127,20 @@ fn head_tree_entry(repo: &str, rel: &str) -> Result<Option<(String, String)>, Co
     Ok(None)
 }
 
+/// `git update-index --add --cacheinfo <mode>,<sha>,<path>` as one comma
+/// separated argument: the path stays a data argument even when it starts with
+/// `-`.
+fn cacheinfo_args(mode: &str, sha: &str, rel: &str) -> Vec<String> {
+    let cacheinfo = format!("{mode},{sha},{rel}");
+    args(&["update-index", "--add", "--cacheinfo", cacheinfo.as_str()])
+}
+
+/// `git update-index --force-remove -- <old_rel>`: `--` stops a `-`-leading
+/// path from being parsed as an option.
+fn force_remove_args(old_rel: &str) -> Vec<String> {
+    args(&["update-index", "--force-remove", "--", old_rel])
+}
+
 /// Gives the temporary index the content HEAD holds at `old_rel` for the new path
 /// of a rename or copy whose diff arrived without a file header, so its hunks
 /// apply. A rename also drops the old path from the index; a copy keeps it.
@@ -1121,11 +1154,7 @@ fn seed_old_content(
     let Some((mode, sha)) = head_tree_entry(repo, old_rel)? else {
         return Err(CommitFailure::message(t!("was_renamed_copied_but_head_has_no_such", rel = rel, old_rel = old_rel)));
     };
-    let mut argv = args(&["update-index", "--add", "--cacheinfo"]);
-    argv.push(mode);
-    argv.push(sha);
-    argv.push(rel.to_string());
-    let out = git_with(repo, &argv, Some(env), None)
+    let out = git_with(repo, &cacheinfo_args(&mode, &sha, rel), Some(env), None)
         .map_err(|e| CommitFailure::message(t!("failed_prepare_renamed_file_s_content_2", rel = rel, e = e)))?;
     if out.status != Some(0) {
         let detail = crate::compose_output(&out.stdout, &out.stderr);
@@ -1135,9 +1164,7 @@ fn seed_old_content(
         });
     }
     if status == "renamed" {
-        let mut remove = args(&["update-index", "--force-remove"]);
-        remove.push(old_rel.to_string());
-        let out = git_with(repo, &remove, Some(env), None)
+        let out = git_with(repo, &force_remove_args(old_rel), Some(env), None)
             .map_err(|e| CommitFailure::message(t!("failed_prepare_renamed_file_s_content", old_rel = old_rel, e = e)))?;
         if out.status != Some(0) {
             let detail = crate::compose_output(&out.stdout, &out.stderr);
@@ -1697,6 +1724,32 @@ mod tests {
         assert_eq!(changes[4].old_path.as_deref(), Some("from.rs"));
         assert_eq!(changes[4].path, "to.rs");
         assert!(parse_name_status_z("").is_empty());
+    }
+
+    #[test]
+    fn update_index_args_keep_dash_paths_as_data() {
+        assert_eq!(
+            cacheinfo_args("100644", "abc", "-dash.txt"),
+            vec!["update-index", "--add", "--cacheinfo", "100644,abc,-dash.txt"]
+        );
+        assert_eq!(
+            force_remove_args("-dash.txt"),
+            vec!["update-index", "--force-remove", "--", "-dash.txt"]
+        );
+    }
+
+    #[test]
+    fn fetch_refuses_refspec_like_branch_names() {
+        use openidea_plugin::mock::MockHost;
+
+        let host = MockHost::install().with_capabilities(&["process:git"]);
+        for branch in ["a:refs/heads/master", "+feature", "--upload-pack=x", "main..dev", "a b"] {
+            match fetch("/work/proj", "origin", branch) {
+                Err(err) => assert!(err.contains("invalid remote or branch name"), "{branch}: {err}"),
+                Ok(_) => panic!("{branch} must be refused"),
+            }
+        }
+        assert!(host.process_runs().is_empty(), "unsafe names must never reach git");
     }
 
     #[test]
