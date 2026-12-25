@@ -3446,17 +3446,17 @@ mod tests {
         let remotes = vec![
             RemoteInfo {
                 name: "gitlab".into(),
-                fetch_url: "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git".into(),
-                push_url: "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git".into(),
+                fetch_url: "ssh://git@gitlab.example.com:9022/team/proj.git".into(),
+                push_url: "ssh://git@gitlab.example.com:9022/team/proj.git".into(),
             },
             RemoteInfo {
                 name: "origin".into(),
-                fetch_url: "ssh://u@47.109.61.119:29418/kaitian/jxc".into(),
-                push_url: "ssh://u@47.109.61.119:29418/kaitian/jxc".into(),
+                fetch_url: "ssh://u@gerrit.example.com:29418/team/proj".into(),
+                push_url: "ssh://u@gerrit.example.com:29418/team/proj".into(),
             },
         ];
         let blocked = [
-            "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git",
+            "ssh://git@gitlab.example.com:9022/team/proj.git",
             "https://github.com/a/b.git",
         ];
         let mut kind_of = |url: &str| {
@@ -5321,7 +5321,7 @@ mod tests {
         // server answers; the Gerrit remote answers `gerrit version`.
         host.on_process("ssh", |args, _stdin| {
             let joined = args.join(" ");
-            if joined.contains("gitlab.mygjp.com.cn") {
+            if joined.contains("gitlab.example.com") {
                 Ok(ProcessOutput {
                     status: Some(1),
                     stdout: String::new(),
@@ -5341,8 +5341,8 @@ mod tests {
             upstream: Some("origin/feature-6.7".into()),
             ahead: 2,
             remotes: vec![
-                ("gitlab".into(), "ssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git".into()),
-                ("origin".into(), "ssh://u@47.109.61.119:29418/kaitian/jxc".into()),
+                ("gitlab".into(), "ssh://git@gitlab.example.com:9022/team/proj.git".into()),
+                ("origin".into(), "ssh://u@gerrit.example.com:29418/team/proj".into()),
             ],
             ..Default::default()
         }]);
@@ -5354,7 +5354,7 @@ mod tests {
             if joined.contains("remote -v") {
                 out(
                     0,
-                    "gitlab\tssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git (fetch)\ngitlab\tssh://git@gitlab.mygjp.com.cn:9022/kaitian/jxc.git (push)\norigin\tssh://u@47.109.61.119:29418/kaitian/jxc (fetch)\norigin\tssh://u@47.109.61.119:29418/kaitian/jxc (push)\n",
+                    "gitlab\tssh://git@gitlab.example.com:9022/team/proj.git (fetch)\ngitlab\tssh://git@gitlab.example.com:9022/team/proj.git (push)\norigin\tssh://u@gerrit.example.com:29418/team/proj (fetch)\norigin\tssh://u@gerrit.example.com:29418/team/proj (push)\n",
                     "",
                 )
             } else if joined.contains("rev-parse --show-toplevel") {
@@ -5380,7 +5380,7 @@ mod tests {
             } else if joined.contains("status --porcelain") {
                 out(0, "", "")
             } else if joined.contains("ls-remote") {
-                if joined.contains("gitlab.mygjp.com.cn") {
+                if joined.contains("gitlab.example.com") {
                     out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\n", "")
                 } else {
                     out(0, "0123456789abcdef0123456789abcdef01234567\tHEAD\nd08dfd28efa88b644d2cfd2fde4f55d379134a84\trefs/notes/review\n", "")
@@ -5416,7 +5416,7 @@ mod tests {
         let state = plugin.build_state(&host.invocation(), &Prefs::default(), "", "gitlab", "feature-6.7");
         assert_eq!(state.remote, "gitlab");
         let reason = state.push_blocked.expect("gitlab remote is blocked");
-        assert!(reason.contains("gitlab.mygjp.com.cn"), "{reason}");
+        assert!(reason.contains("gitlab.example.com"), "{reason}");
         assert!(state.fetch_note.is_none());
         assert!(state.hook_hint.is_empty());
         assert!(state.commits.is_empty());
@@ -5431,7 +5431,7 @@ mod tests {
         };
         let result = plugin.push_response(&PushReq { id: 7, form }, &host.invocation());
         assert!(!result.ok);
-        assert!(result.error.unwrap_or_default().contains("gitlab.mygjp.com.cn"));
+        assert!(result.error.unwrap_or_default().contains("gitlab.example.com"));
         assert!(!host.process_runs().iter().any(|r| r.args.iter().any(|a| a == "push")));
     }
 

@@ -106,8 +106,8 @@ fn raw_project_path(url: &str) -> Option<String> {
     if path.is_empty() { None } else { Some(path.to_string()) }
 }
 
-/// The Gerrit project name carried by a remote URL path (`/kaitian/jxc.git`
-/// -> `kaitian/jxc`); `None` when the path is empty or carries characters that
+/// The Gerrit project name carried by a remote URL path (`/team/proj.git`
+/// -> `team/proj`); `None` when the path is empty or carries characters that
 /// are not safe to put into a remote `gerrit query`.
 pub fn project_of_remote(url: &str) -> Option<String> {
     let path = raw_project_path(url)?;
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn project_path_must_be_safe_for_the_remote_query() {
-        assert_eq!(project_of_remote("ssh://u@h:29418/kaitian/jxc.git").as_deref(), Some("kaitian/jxc"));
+        assert_eq!(project_of_remote("ssh://u@h:29418/team/proj.git").as_deref(), Some("team/proj"));
         assert_eq!(project_of_remote("u@h:team/proj").as_deref(), Some("team/proj"));
         assert_eq!(project_of_remote("ssh://u@h:29418/"), None);
         // A malicious remote URL must not reach the remote command string.
@@ -399,9 +399,9 @@ mod tests {
 
     #[test]
     fn parses_ssh_urls_with_user_and_port() {
-        let t = parse_ssh_target("ssh://dztyh97@47.109.61.119:29418/kaitian/jxc").unwrap();
-        assert_eq!(t.user.as_deref(), Some("dztyh97"));
-        assert_eq!(t.host, "47.109.61.119");
+        let t = parse_ssh_target("ssh://alice@gerrit.example.com:29418/team/proj").unwrap();
+        assert_eq!(t.user.as_deref(), Some("alice"));
+        assert_eq!(t.host, "gerrit.example.com");
         assert_eq!(t.port, Some(29418));
     }
 
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn project_strips_leading_slash_and_git_suffix() {
-        assert_eq!(project_of_remote("ssh://u@h:29418/kaitian/jxc.git").as_deref(), Some("kaitian/jxc"));
+        assert_eq!(project_of_remote("ssh://u@h:29418/team/proj.git").as_deref(), Some("team/proj"));
         assert_eq!(project_of_remote("u@h:team/proj").as_deref(), Some("team/proj"));
         assert_eq!(project_of_remote("ssh://u@h:29418/").as_deref(), None);
     }

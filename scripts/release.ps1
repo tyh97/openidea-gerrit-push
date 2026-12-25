@@ -23,9 +23,10 @@ if ($Matches[1] -ne $version) {
 }
 Write-Host "Building openidea-gerrit-push v$version ..."
 
-# 别把本机 Cargo 注册表路径（C:\Users\<用户名>\.cargo）写进 wasm
+# 别把本机 Cargo 注册表路径（C:\Users\<用户名>\.cargo）与用户目录（rustup 工具链的
+# 标准库源码路径等）写进 wasm：构建机用户名会随发布包泄露（与 publish.ps1 保持一致）
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-$env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo"
+$env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$env:USERPROFILE=user"
 
 cargo build --release --target wasm32-wasip2
 if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（exit $LASTEXITCODE）" }

@@ -538,7 +538,7 @@ mod tests {
         assert_eq!(host_of_remote("ssh://u@gerrit.example.com:29418/team/proj.git"), "gerrit.example.com");
         assert_eq!(host_of_remote("git@github.com:a/b.git"), "github.com");
         assert_eq!(host_of_remote("https://github.com/u/proj"), "github.com");
-        assert_eq!(host_of_remote("https://gitlab.mygjp.com.cn:8443/a/b.git"), "gitlab.mygjp.com.cn");
+        assert_eq!(host_of_remote("https://gitlab.example.com:8443/a/b.git"), "gitlab.example.com");
         assert_eq!(host_of_remote("/local/path/repo.git"), "");
         assert_eq!(host_of_remote("C:\\work\\repo"), "");
     }
