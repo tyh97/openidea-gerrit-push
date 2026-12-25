@@ -40,7 +40,7 @@ change-notes = """0.3.1 — Security fix: SSH target parsing in precheck / recov
 0.1.0 — First release: automatic refs/for assembly (reviewers/cc/topic/hashtags/wip), commit list and Change-Id checks, push results and link extraction."""
 categories = ["vcs", "tools"]
 icon = "icon.svg"
-engines.openidea = "^1.25"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 # 启动完成即激活（状态栏常驻入口不需要先点命令）；VCS 变化时唤醒刷新计数；
 # 焦点/打开文件事件也唤醒：装好插件或新开窗口后，编辑器恢复/聚焦即激活并刷新本窗口计数
