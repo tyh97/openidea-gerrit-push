@@ -102,11 +102,14 @@
     lastPushOp: "push",
     intercept: false,
     programBusy: false,
+    recoverBusy: null,
+    recoverCtx: null,
   };
 
   let previewTimer = 0;
   let toastTimer = 0;
   let precheckTimer = 0;
+  let recoverTimer = 0;
 
   const VERDICT_LABELS = {
     get new() { return I18N.t("new_change"); },
@@ -888,6 +891,9 @@
     const missingReq = missingRequiredFields();
     const programs = (s.sel && s.sel.programs) || null;
     const gitBlocked = !!(programs && programs.git && programs.git !== "ready");
+    // Handling page still blocked: the abandoned Change must be resolved above
+    // first, so the footer push button must not look like a dead click.
+    const interceptBlocked = !!(s.sel && s.intercept && !s.pushing && closedIncluded().length);
     let disabled = false;
     if (s.pushing || s.amendConfirm) {
       disabled = true;
@@ -896,6 +902,8 @@
     } else if (s.loading) {
       disabled = true;
     } else if (s.sel.pushBlocked) {
+      disabled = true;
+    } else if (interceptBlocked) {
       disabled = true;
     } else if (gitBlocked) {
       disabled = true;
@@ -922,13 +930,25 @@
     // Closed changes no longer disable push: clicking it opens the
     // second-level handling page (recover / re-precheck / push again).
     el.btnPush.disabled = disabled;
+    el.btnPush.title = disabled && interceptBlocked ? I18N.t("resolve_abandoned_change_before_pushing") : "";
+    el.btnBack.disabled = s.pushing;
+    el.btnRefresh.disabled = s.pushing || !!s.loading;
     el.btnPush.classList.toggle("busy", s.pushing);
-    if (s.pushing) el.btnPush.textContent = s.amendPushing ? I18N.t("amending_pushing_2") : commitMode ? I18N.t("committing_pushing") : I18N.t("pushing");
-    else el.btnPush.textContent = commitMode ? I18N.t("commit_push_gerrit") : I18N.t("push_gerrit");
+    if (s.pushing) {
+      el.btnPush.textContent = s.recoverBusy
+        ? (s.recoverBusy.mode === "restore" ? I18N.t("restoring_change_pushing") : I18N.t("assigning_new_change_id_pushing"))
+        : s.amendPushing ? I18N.t("amending_pushing_2") : commitMode ? I18N.t("committing_pushing") : I18N.t("pushing");
+    } else {
+      el.btnPush.textContent = commitMode ? I18N.t("commit_push_gerrit") : I18N.t("push_gerrit");
+    }
 
     if (s.fatal || !s.sel) return;
     if (s.pushing) {
-      setStatus(s.amendPushing ? I18N.t("amending_pushing_gerrit_please_wait") : commitMode ? I18N.t("committing_pushing_gerrit_please_wait") : I18N.t("pushing_gerrit_please_wait"), "");
+      if (s.recoverBusy) {
+        setStatus(s.recoverBusy.mode === "restore" ? I18N.t("restoring_change_pushing") : I18N.t("assigning_new_change_id_pushing"), "");
+      } else {
+        setStatus(s.amendPushing ? I18N.t("amending_pushing_gerrit_please_wait") : commitMode ? I18N.t("committing_pushing_gerrit_please_wait") : I18N.t("pushing_gerrit_please_wait"), "");
+      }
     } else if (s.loading) {
       setStatus(I18N.t("loading_repository_info"), "");
     } else if (s.amendConfirm) {
@@ -1160,6 +1180,9 @@
     s.precheckSeq += 1;
     s.closedChange = null;
     s.intercept = false;
+    s.recoverBusy = null;
+    s.recoverCtx = null;
+    stopRecoverTicker();
     s.lastAmendPaths = null;
     s.programBusy = false;
     // Invalidate any refresh still in flight so its state cannot replace init.
@@ -1480,10 +1503,46 @@
     return row;
   }
 
+  function recoverProgressText() {
+    const started = (s.recoverBusy && s.recoverBusy.startedAt) || Date.now();
+    const seconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
+    return I18N.t("recover_waiting_gerrit_elapsed", { duration: seconds + " s" });
+  }
+
+  function stopRecoverTicker() {
+    if (recoverTimer) {
+      clearInterval(recoverTimer);
+      recoverTimer = 0;
+    }
+  }
+
+  function startRecoverTicker() {
+    stopRecoverTicker();
+    recoverTimer = setInterval(() => {
+      if (!s.pushing || !s.recoverBusy) {
+        stopRecoverTicker();
+        return;
+      }
+      const nodes = document.querySelectorAll(".recover-progress-text");
+      for (const node of nodes) node.textContent = recoverProgressText();
+    }, 1000);
+  }
+
+  // Rebuild the mounted recover panel in place from the current busy state
+  // (disabled buttons, spinner and elapsed text) without touching the page.
+  function refreshRecoverPanel() {
+    const old = el.resultView.querySelector(".recover-panel");
+    if (!old || !s.recoverCtx) return;
+    old.replaceWith(recoverPanel(s.recoverCtx.change, s.recoverCtx.op, s.recoverCtx.paths, s.recoverCtx.allowNewId));
+  }
+
   function recoverPanel(change, op, paths, allowNewId = true) {
     const panel = document.createElement("div");
     panel.className = "recover-panel";
     const abandoned = closedKind(change) === "abandoned";
+    // While a recovery op is in flight both actions stay locked and show
+    // progress: a second click would restore / rewrite the Change-Id again.
+    const busyMode = s.pushing && s.recoverBusy ? s.recoverBusy.mode : "";
     const titleRow = document.createElement("div");
     titleRow.className = "recover-title-row";
     const title = document.createElement("div");
@@ -1517,8 +1576,11 @@
       const restore = document.createElement("button");
       restore.type = "button";
       restore.className = "btn primary";
-      restore.textContent = op === "amend-push" ? I18N.t("restore_change_update_patch_set") : I18N.t("restore_change_continue_push");
+      restore.textContent = busyMode === "restore"
+        ? I18N.t("restoring_change_pushing")
+        : op === "amend-push" ? I18N.t("restore_change_update_patch_set") : I18N.t("restore_change_continue_push");
       restore.disabled = s.pushing;
+      restore.classList.toggle("busy", busyMode === "restore");
       restore.title = I18N.t("gerrit_review_restore_restores_change_confirm_it");
       restore.addEventListener("click", () => doRecover("restore", op, paths));
       actions.appendChild(restore);
@@ -1526,8 +1588,9 @@
     const newId = document.createElement("button");
     newId.type = "button";
     newId.className = "btn";
-    newId.textContent = I18N.t("new_change_id_submit_new_change");
+    newId.textContent = busyMode === "new-id" ? I18N.t("assigning_new_change_id_pushing") : I18N.t("new_change_id_submit_new_change");
     newId.disabled = s.pushing || !allowNewId;
+    newId.classList.toggle("busy", busyMode === "new-id");
     newId.title = allowNewId
       ? I18N.t("amend_drops_old_change_id_commit_msg")
       : I18N.t("new_change_id_only_rewrites_head_latest");
@@ -1537,9 +1600,23 @@
     cancel.type = "button";
     cancel.className = "btn";
     cancel.textContent = I18N.t("cancel");
-    cancel.addEventListener("click", () => panel.remove());
+    cancel.disabled = s.pushing;
+    cancel.addEventListener("click", () => {
+      if (s.pushing) return;
+      s.recoverCtx = null;
+      panel.remove();
+    });
     actions.appendChild(cancel);
     panel.appendChild(actions);
+    if (busyMode) {
+      const progress = document.createElement("div");
+      progress.className = "recover-progress";
+      const text = document.createElement("span");
+      text.className = "recover-progress-text";
+      text.textContent = recoverProgressText();
+      progress.appendChild(text);
+      panel.appendChild(progress);
+    }
     return panel;
   }
 
@@ -1547,6 +1624,7 @@
     if (s.pushing || !s.sel) return;
     s.pushing = true;
     s.amendPushing = op === "amend-push";
+    s.recoverBusy = { mode: mode, startedAt: Date.now() };
     s.pushId += 1;
     s.lastPushOp = op;
     s.closedChange = null;
@@ -1558,7 +1636,12 @@
     if (s.lastResultCommitted) form.tip = null;
     form.recover = mode;
     if (op === "amend-push" && paths) form.amendPaths = paths;
-    setStatus(mode === "restore" ? I18N.t("restoring_change_pushing") : I18N.t("assigning_new_change_id_pushing"), "");
+    // Lock the panel and show the busy state before the round trip: restoring
+    // a Change and rewriting a Change-Id are server-side side effects, and the
+    // wait (SSH query + restore + push) can take several seconds.
+    startRecoverTicker();
+    refreshRecoverPanel();
+    updatePushEnabled();
     send({ op: op, id: s.pushId, form: form });
   }
 
@@ -1636,6 +1719,7 @@
   function refreshIntercept() {
     if (!s.intercept) return;
     const closed = closedIncluded();
+    s.recoverCtx = null;
     for (const sel of [".recover-panel", ".precheck-row", ".intercept-note"]) {
       const old = el.resultView.querySelector(sel);
       if (old) old.remove();
@@ -1645,6 +1729,7 @@
     const put = (node) => { if (anchor) el.resultView.insertBefore(node, anchor); else el.resultView.appendChild(node); };
     if (closed.length) {
       s.closedChange = { id: s.pushId, change: closed[0] };
+      s.recoverCtx = { change: closed[0], op: "push", paths: null, allowNewId: headIsTip() };
       put(recoverPanel(closed[0], "push", null, headIsTip()));
       el.resultSubtitle.textContent = closedChangeText(closed[0]);
     } else {
@@ -1682,7 +1767,6 @@
     el.resultIcon.textContent = closed.length ? "✕" : "✓";
     el.resultTitle.textContent = closed.length ? I18N.t("push_intercepted") : I18N.t("pre_check_passed");
     show(el.btnPush, true);
-    el.btnPush.disabled = false;
     updatePushEnabled();
   }
 
@@ -1690,6 +1774,9 @@
     if (s.pushing || !s.sel || el.btnPush.disabled) return;
     const closed = closedIncluded();
     if (closed.length && s.mode !== "commit") {
+      // Already on the handling page with the Change still blocked: the
+      // recover buttons above are the only way forward, so do nothing.
+      if (s.intercept) return;
       enterIntercept(closed[0]);
       return;
     }
@@ -1704,6 +1791,7 @@
   function showResult(msg) {
     s.result = msg;
     s.lastResultCommitted = !!msg.committed;
+    s.recoverCtx = null;
     const oldRecover = el.resultView.querySelector(".recover-panel");
     if (oldRecover) oldRecover.remove();
     for (const sel of [".precheck-row", ".intercept-note"]) {
@@ -1713,6 +1801,12 @@
     document.body.classList.add("result-mode");
     show(el.formView, false);
     show(el.resultView, true);
+    // The push is no longer in flight: release the controls updatePushEnabled()
+    // locked while it was running (the footer push button stays hidden here and
+    // is recomputed when the form / handling page shows it again).
+    el.btnBack.disabled = false;
+    el.btnRefresh.disabled = false;
+    el.btnPush.classList.remove("busy");
     show(el.btnBack, msg.committed ? !msg.ok : true);
     el.btnBack.textContent = msg.committed && !msg.ok ? I18N.t("continue_push") : I18N.t("back_edit");
     show(el.btnPush, false);
@@ -1775,6 +1869,8 @@
     s.intercept = false;
     s.pushing = false;
     s.amendPushing = false;
+    s.recoverBusy = null;
+    stopRecoverTicker();
     showResult(msg);
     if (!msg.ok && s.closedChange && s.closedChange.id === msg.id) {
       // Amend already exists (committed) -> recovery only pushes; otherwise
@@ -1784,6 +1880,7 @@
       const head = el.resultView.querySelector(".result-head");
       // After an amend already rewrote HEAD, HEAD is what the recovery pushes.
       const headIsTip = s.lastResultCommitted || !s.sel || !(s.sel.commits || []).length || !s.tip || s.tip === s.sel.commits[0].hash;
+      s.recoverCtx = { change: s.closedChange.change, op: op, paths: paths, allowNewId: headIsTip };
       const panel = recoverPanel(s.closedChange.change, op, paths, headIsTip);
       if (head && head.nextSibling) el.resultView.insertBefore(panel, head.nextSibling);
       else el.resultView.appendChild(panel);
@@ -1791,8 +1888,12 @@
   }
 
   function backToForm() {
+    // The handling page is mid-recovery: keep the progress visible until the
+    // push result lands instead of leaving the half-finished page.
+    if (s.pushing) return;
     s.closedChange = null;
     s.intercept = false;
+    s.recoverCtx = null;
     const oldRecover = el.resultView.querySelector(".recover-panel");
     if (oldRecover) oldRecover.remove();
     for (const sel of [".precheck-row", ".intercept-note"]) {
